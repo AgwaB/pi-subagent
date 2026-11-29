@@ -132,7 +132,7 @@ async function widgetUnitChecks() {
 	assert.match(drawer, /Subagents/);
 	assert.match(drawer, /▸ \S+ reviewer/);
 	assert.match(drawer, /run_active/);
-	assert.match(drawer, /backend  headless · opus/);
+	assert.match(drawer, /── run_active ─+\n    running · agent reviewer · headless · opus · \d+:\d\d\n ↑↓/, "details sit below the list");
 	assert.doesNotMatch(drawer, /run_old/, "long-finished runs are not shown");
 	for (const line of component.render(100))
 		assert.ok(stripAnsi(line).length <= 100, "drawer fits the width");

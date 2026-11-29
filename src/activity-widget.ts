@@ -27,7 +27,6 @@ const SPINNER_MS = 120;
 /** Finished runs stay in the widget this long after they complete. */
 const RECENT_TERMINAL_MS = 30_000;
 const MAX_LIST_ROWS = 6;
-const MIN_SPLIT_WIDTH = 56;
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 interface WidgetTheme {
@@ -248,9 +247,7 @@ export class ActivityWidget {
 		const safeWidth = Math.max(1, width);
 		if (this.shown.length === 0) return [];
 		if (!this.expanded) return [clip(this.summaryLine(), safeWidth)];
-		return safeWidth >= MIN_SPLIT_WIDTH
-			? this.renderDrawer(safeWidth)
-			: this.renderNarrow(safeWidth);
+		return this.renderDrawer(safeWidth);
 	}
 
 	private select(index: number): void {
@@ -442,65 +439,65 @@ export class ActivityWidget {
 		return `${marker} ${this.icon(run)} ${selected ? bold(this.theme, label) : label} ${style(this.theme, "muted", elapsed)}`;
 	}
 
-	private detailLines(run: ActivityRun | undefined): string[] {
+	/**
+	 * The selected run, under the list rather than beside it so it does not
+	 * read as one cell per row.
+	 */
+	private detailLines(run: ActivityRun | undefined, width: number): string[] {
 		if (run === undefined) return [];
-		const field = (name: string, value: string, color = "text") =>
-			`${style(this.theme, "muted", pad(name, 9))}${style(this.theme, color, value)}`;
+		const muted = (text: string) => style(this.theme, "muted", text);
+		const sep = muted(" · ");
+		const head = ` ${cleanLabel(run.runId)} `;
 		const lines = [
-			bold(this.theme, run.runId),
-			field("status", runStatusText(run), runColor(run)),
-			field("agent", run.agent === null ? "—" : cleanLabel(run.agent)),
-			field(
-				"backend",
-				`${run.backend}${run.model.length > 0 ? ` · ${cleanLabel(run.model)}` : ""}`,
-			),
-			field(
-				"elapsed",
-				`${formatRunElapsed(run.startedAt, run.completedAt)}${run.attempts > 1 ? ` · ${run.attempts} attempts` : ""}`,
-			),
+			`${style(this.theme, "borderMuted", "──")}${bold(this.theme, head)}${style(this.theme, "borderMuted", "─".repeat(Math.max(0, width - visibleLength(head) - 3)))}`,
 		];
+		const facts = [
+			style(this.theme, runColor(run), runStatusText(run)),
+			`${run.backend}${run.model.length > 0 ? ` ${muted("·")} ${cleanLabel(run.model)}` : ""}`,
+			formatRunElapsed(run.startedAt, run.completedAt),
+		];
+		if (run.agent !== null) facts.splice(1, 0, `${muted("agent")} ${cleanLabel(run.agent)}`);
+		if (run.attempts > 1) facts.push(`${run.attempts} attempts`);
 		if (run.children !== undefined)
-			lines.push(
-				field(
-					"children",
-					`${run.children.total} · running ${run.children.running} · failed ${run.children.failed}`,
-					run.children.failed > 0 ? "error" : "muted",
+			facts.push(
+				style(
+					this.theme,
+					run.children.failed > 0 ? "error" : "text",
+					`children ${run.children.total} · running ${run.children.running} · failed ${run.children.failed}`,
 				),
 			);
+		lines.push(`    ${facts.join(sep)}`);
 		if (run.failureKind !== null)
-			lines.push(field("failure", run.failureKind, "error"));
+			lines.push(`    ${muted("failure")} ${style(this.theme, "error", run.failureKind)}`);
 		return lines;
 	}
 
 	/**
-	 * List + detail without a box: no right edge or column rules, so a
-	 * terminal that measures a glyph differently cannot misalign a border.
+	 * The list, then the selected run's details below it. No side-by-side
+	 * columns or box edges, so nothing can misalign or look per-row.
 	 */
 	private renderDrawer(width: number): string[] {
-		const leftWidth = Math.min(40, Math.max(22, Math.floor(width * 0.4)));
-		const gap = "   ";
+		const rowWidth = Math.min(60, width - 1);
 		const { runs, start } = this.listWindow();
-		const left = runs.map((run) => this.listRow(run, leftWidth));
+		const title = " Subagents ";
+		const lines = [
+			`${style(this.theme, "accent", bold(this.theme, title))}${style(this.theme, "borderMuted", "─".repeat(Math.max(0, width - title.length - 1)))}`,
+			...runs.map((run) => this.listRow(run, rowWidth)),
+		];
 		if (this.shown.length > runs.length)
-			left.push(
+			lines.push(
 				style(
 					this.theme,
 					"muted",
 					`  ${start + 1}-${start + runs.length} of ${this.shown.length} · ↑↓ to scroll`,
 				),
 			);
-		const right = this.detailLines(
-			this.shown.find((run) => run.key === this.selectedKey),
+		lines.push(
+			...this.detailLines(
+				this.shown.find((run) => run.key === this.selectedKey),
+				width,
+			),
 		);
-		const title = " Subagents ";
-		const lines = [
-			`${style(this.theme, "accent", bold(this.theme, title))}${style(this.theme, "borderMuted", "─".repeat(Math.max(0, width - title.length - 1)))}`,
-		];
-		const rows = Math.max(left.length, right.length);
-		for (let index = 0; index < rows; index += 1)
-			lines.push(
-				`${pad(left[index] ?? "", leftWidth)}${gap}${right[index] ?? ""}`,
-			);
 		lines.push(` ${this.helpText()}`);
 		return lines.map((line) => clip(line, width));
 	}
@@ -514,16 +511,6 @@ export class ActivityWidget {
 			`${key("enter")} ${label("details")}`,
 			`${key("esc")} ${label("close")}`,
 		].join(label(" · "));
-	}
-
-	private renderNarrow(width: number): string[] {
-		const { runs } = this.listWindow();
-		const lines = [
-			style(this.theme, "accent", bold(this.theme, clip(" Subagents", width))),
-			...runs.map((run) => clip(this.listRow(run, width - 1), width)),
-		];
-		lines.push(clip(` ${this.helpText()}`, width));
-		return lines;
 	}
 }
 
