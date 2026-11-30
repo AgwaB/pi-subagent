@@ -3,12 +3,11 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import { clip, stripAnsi, visibleLength } from "./core/text-width.ts";
+import { clip } from "./core/text-width.ts";
 import {
 	type ActivityRun,
 	createSessionActivityLoader,
 	currentSessionId,
-	formatRunElapsed,
 	isActiveStatus,
 	isArrowKey,
 	isEnterKey,
@@ -18,15 +17,24 @@ import {
 	type SessionActivityLoader,
 	showSubagentPanel,
 } from "./panel.ts";
+import {
+	firstFocusKey,
+	focusedKey,
+	joinFocus,
+	leaveFocus,
+	moveFocus,
+	setFocus,
+} from "./below-editor-focus.ts";
 import { onRunLocatorWritten } from "./orchestrate/run-ref.ts";
 import { readPreferences, writePreferences } from "./preferences.ts";
 
 export const ACTIVITY_WIDGET_KEY = "subagent-activity";
+/** Highest of the cooperating below-editor widgets (agent-workflow's sits below). */
+const FOCUS_RANK = 100;
 const POLL_MS = 1_500;
 const SPINNER_MS = 120;
 /** Finished runs stay in the widget this long after they complete. */
 const RECENT_TERMINAL_MS = 30_000;
-const MAX_LIST_ROWS = 6;
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 interface WidgetTheme {
@@ -71,52 +79,20 @@ function style(theme: WidgetTheme | undefined, color: string, text: string) {
 	return theme?.fg?.(color, text) ?? text;
 }
 
-function bold(theme: WidgetTheme | undefined, text: string): string {
-	return theme?.bold?.(text) ?? text;
-}
-
-function pad(text: string, width: number): string {
-	const visible = visibleLength(text);
-	return visible >= width
-		? clip(text, width)
-		: text + " ".repeat(width - visible);
-}
-
 function plural(count: number, word: string): string {
 	return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
-function cleanLabel(text: string): string {
-	return stripAnsi(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
-}
-
-function runLabel(run: ActivityRun): string {
-	return cleanLabel(run.agent ?? run.runId);
-}
-
-function runColor(run: ActivityRun): string {
-	if (isActiveStatus(run.status) || run.status === "cancelled")
-		return "warning";
-	return run.failed ? "error" : "success";
-}
-
-function runStatusText(run: ActivityRun): string {
-	if (isActiveStatus(run.status)) return run.status;
-	if (run.failed && run.status === "completed") return "completed (child failures)";
-	return run.status;
-}
-
 /**
- * Below-editor widget listing the current session's running and just-finished
- * subagent runs. Collapsed it is one summary line; with an empty editor, ↓
- * expands it into a list + detail drawer navigated with ↑↓, where Enter opens
- * the run in the /subagent panel detail pane and Esc returns to the editor.
+ * Below-editor widget summarising the current session's running and
+ * just-finished subagent runs in one line. With an empty editor, ↓ selects it
+ * (↓/↑ move to other cooperating widget lines, see below-editor-focus.ts) and
+ * Enter opens the /subagent panel on the first shown run; Esc returns to the
+ * editor.
  */
 export class ActivityWidget {
 	private runs: ActivityRun[] = [];
 	private shown: ActivityRun[] = [];
-	private expanded = false;
-	private selectedKey: string | undefined;
 	private readonly inFlight = new Set<string>();
 	private installed = false;
 	private tui: WidgetTui | undefined;
@@ -158,10 +134,6 @@ export class ActivityWidget {
 		void this.refresh();
 	}
 
-	isExpanded(): boolean {
-		return this.expanded;
-	}
-
 	/** Reload the session's runs and update the widget. */
 	async refresh(): Promise<void> {
 		if (this.disposed) return;
@@ -192,41 +164,34 @@ export class ActivityWidget {
 			return undefined;
 		if (isKeyRelease(data)) return undefined;
 		const editor = this.focusedEditor();
-		if (!this.expanded) {
+		const focused = focusedKey();
+		if (focused === undefined) {
 			if (
 				editor !== undefined &&
 				isArrowKey(data, "down") &&
 				editor.getText().length === 0 &&
 				editor.isShowingAutocomplete?.() !== true
 			) {
-				this.expanded = true;
-				this.selectedKey = this.shown[0]?.key;
-				this.requestRender();
+				setFocus(firstFocusKey());
 				return { consume: true };
 			}
 			return undefined;
 		}
-		// A dialog or panel took focus: fold away and leave its keys alone.
+		// Another widget's line is selected: its listener handles the keys.
+		if (focused !== ACTIVITY_WIDGET_KEY) return undefined;
+		// A dialog or panel took focus: give the selection back and leave its keys alone.
 		if (editor === undefined) {
-			this.collapse();
+			setFocus(undefined);
 			return undefined;
 		}
-		const index = Math.max(
-			0,
-			this.shown.findIndex((run) => run.key === this.selectedKey),
-		);
-		if (isArrowKey(data, "up")) {
-			if (index === 0) this.collapse();
-			else this.select(index - 1);
-			return { consume: true };
-		}
-		if (isArrowKey(data, "down")) {
-			this.select(Math.min(this.shown.length - 1, index + 1));
+		if (isArrowKey(data, "down") || isArrowKey(data, "up")) {
+			moveFocus(ACTIVITY_WIDGET_KEY, isArrowKey(data, "down") ? "down" : "up");
 			return { consume: true };
 		}
 		if (isEnterKey(data)) {
-			const run = this.shown[index];
-			this.collapse();
+			// The panel takes the screen; closing it returns to the editor.
+			const run = this.shown[0];
+			setFocus(undefined);
 			if (run !== undefined)
 				void this.options
 					.openRun(run)
@@ -235,31 +200,18 @@ export class ActivityWidget {
 			return { consume: true };
 		}
 		if (isEscapeKey(data)) {
-			this.collapse();
+			setFocus(undefined);
 			return { consume: true };
 		}
 		// Any other key goes back to the editor.
-		this.collapse();
+		setFocus(undefined);
 		return undefined;
 	}
 
 	render(width: number): string[] {
 		const safeWidth = Math.max(1, width);
 		if (this.shown.length === 0) return [];
-		if (!this.expanded) return [clip(this.summaryLine(), safeWidth)];
-		return this.renderDrawer(safeWidth);
-	}
-
-	private select(index: number): void {
-		this.selectedKey = this.shown[index]?.key ?? this.selectedKey;
-		this.requestRender();
-	}
-
-	private collapse(): void {
-		if (!this.expanded) return;
-		this.expanded = false;
-		// Runs kept only while browsing may drop out now.
-		this.update();
+		return [clip(this.summaryLine(), safeWidth)];
 	}
 
 	private focusedEditor(): EditorLike | undefined {
@@ -277,7 +229,6 @@ export class ActivityWidget {
 
 	private visibleRuns(): ActivityRun[] {
 		const now = this.now();
-		const previous = new Set(this.shown.map((run) => run.key));
 		const active = this.runs
 			.filter((run) => isActiveStatus(run.status))
 			.sort(
@@ -287,8 +238,6 @@ export class ActivityWidget {
 		const finished = this.runs
 			.filter((run) => !isActiveStatus(run.status))
 			.filter((run) => {
-				// While the drawer is open, keep what the user is looking at.
-				if (this.expanded && previous.has(run.key)) return true;
 				const ended =
 					run.completedAt === null ? Number.NaN : Date.parse(run.completedAt);
 				const at = Number.isFinite(ended) ? ended : run.updatedMs;
@@ -301,17 +250,10 @@ export class ActivityWidget {
 	private update(): void {
 		this.shown = this.visibleRuns();
 		if (this.shown.length === 0) {
-			this.expanded = false;
-			this.selectedKey = undefined;
 			this.uninstall();
 			this.stopSpinner();
 			return;
 		}
-		if (
-			this.selectedKey === undefined ||
-			!this.shown.some((run) => run.key === this.selectedKey)
-		)
-			this.selectedKey = this.shown[0]?.key;
 		this.install();
 		if (this.shown.some((run) => isActiveStatus(run.status)))
 			this.startSpinner();
@@ -322,6 +264,10 @@ export class ActivityWidget {
 	private install(): void {
 		if (this.installed) return;
 		this.installed = true;
+		joinFocus(ACTIVITY_WIDGET_KEY, {
+			rank: FOCUS_RANK,
+			requestRender: () => this.requestRender(),
+		});
 		this.host.ui.setWidget(
 			ACTIVITY_WIDGET_KEY,
 			(tui, theme) => {
@@ -341,6 +287,7 @@ export class ActivityWidget {
 	private uninstall(): void {
 		if (!this.installed) return;
 		this.installed = false;
+		leaveFocus(ACTIVITY_WIDGET_KEY);
 		this.tui = undefined;
 		try {
 			this.host.ui.setWidget(ACTIVITY_WIDGET_KEY, undefined, {
@@ -415,102 +362,15 @@ export class ActivityWidget {
 		if (cancelled > 0)
 			counts.push(style(this.theme, "warning", `${cancelled} cancelled`));
 		const tail = counts.length > 0 ? ` ${style(this.theme, "muted", "·")} ${counts.join(style(this.theme, "muted", " · "))}` : "";
-		return ` ${head}${tail}  ${style(this.theme, "dim", "↓")} ${style(this.theme, "muted", "to view")}`;
-	}
-
-	private listWindow(): { runs: ActivityRun[]; start: number } {
-		const index = Math.max(
-			0,
-			this.shown.findIndex((run) => run.key === this.selectedKey),
-		);
-		const start = Math.min(
-			Math.max(0, this.shown.length - MAX_LIST_ROWS),
-			Math.max(0, index - MAX_LIST_ROWS + 1),
-		);
-		return { runs: this.shown.slice(start, start + MAX_LIST_ROWS), start };
-	}
-
-	private listRow(run: ActivityRun, width: number): string {
-		const selected = run.key === this.selectedKey;
+		const focused = focusedKey();
+		const selected = focused === ACTIVITY_WIDGET_KEY;
 		const marker = selected ? style(this.theme, "accent", "▸") : " ";
-		const elapsed = formatRunElapsed(run.startedAt, run.completedAt);
-		const labelWidth = Math.max(1, width - visibleLength(elapsed) - 6);
-		const label = pad(clip(runLabel(run), labelWidth), labelWidth);
-		return `${marker} ${this.icon(run)} ${selected ? bold(this.theme, label) : label} ${style(this.theme, "muted", elapsed)}`;
-	}
-
-	/**
-	 * The selected run, under the list rather than beside it so it does not
-	 * read as one cell per row.
-	 */
-	private detailLines(run: ActivityRun | undefined, width: number): string[] {
-		if (run === undefined) return [];
-		const muted = (text: string) => style(this.theme, "muted", text);
-		const sep = muted(" · ");
-		const head = ` ${cleanLabel(run.runId)} `;
-		const lines = [
-			`${style(this.theme, "borderMuted", "──")}${bold(this.theme, head)}${style(this.theme, "borderMuted", "─".repeat(Math.max(0, width - visibleLength(head) - 3)))}`,
-		];
-		const facts = [
-			style(this.theme, runColor(run), runStatusText(run)),
-			`${run.backend}${run.model.length > 0 ? ` ${muted("·")} ${cleanLabel(run.model)}` : ""}`,
-			formatRunElapsed(run.startedAt, run.completedAt),
-		];
-		if (run.agent !== null) facts.splice(1, 0, `${muted("agent")} ${cleanLabel(run.agent)}`);
-		if (run.attempts > 1) facts.push(`${run.attempts} attempts`);
-		if (run.children !== undefined)
-			facts.push(
-				style(
-					this.theme,
-					run.children.failed > 0 ? "error" : "text",
-					`children ${run.children.total} · running ${run.children.running} · failed ${run.children.failed}`,
-				),
-			);
-		lines.push(`    ${facts.join(sep)}`);
-		if (run.failureKind !== null)
-			lines.push(`    ${muted("failure")} ${style(this.theme, "error", run.failureKind)}`);
-		return lines;
-	}
-
-	/**
-	 * The list, then the selected run's details below it. No side-by-side
-	 * columns or box edges, so nothing can misalign or look per-row.
-	 */
-	private renderDrawer(width: number): string[] {
-		const rowWidth = Math.min(60, width - 1);
-		const { runs, start } = this.listWindow();
-		const title = " Subagents ";
-		const lines = [
-			`${style(this.theme, "accent", bold(this.theme, title))}${style(this.theme, "borderMuted", "─".repeat(Math.max(0, width - title.length - 1)))}`,
-			...runs.map((run) => this.listRow(run, rowWidth)),
-		];
-		if (this.shown.length > runs.length)
-			lines.push(
-				style(
-					this.theme,
-					"muted",
-					`  ${start + 1}-${start + runs.length} of ${this.shown.length} · ↑↓ to scroll`,
-				),
-			);
-		lines.push(
-			...this.detailLines(
-				this.shown.find((run) => run.key === this.selectedKey),
-				width,
-			),
-		);
-		lines.push(` ${this.helpText()}`);
-		return lines.map((line) => clip(line, width));
-	}
-
-	private helpText(): string {
-		// Same as pi's own key hints: key dim, description muted.
-		const key = (text: string) => style(this.theme, "dim", text);
-		const label = (text: string) => style(this.theme, "muted", text);
-		return [
-			`${key("↑↓")} ${label("select")}`,
-			`${key("enter")} ${label("details")}`,
-			`${key("esc")} ${label("close")}`,
-		].join(label(" · "));
+		const hint = selected
+			? `${style(this.theme, "dim", "enter")} ${style(this.theme, "muted", "to view")}`
+			: focused === undefined && firstFocusKey() === ACTIVITY_WIDGET_KEY
+				? `${style(this.theme, "dim", "↓")} ${style(this.theme, "muted", "to select")}`
+				: "";
+		return `${marker} ${head}${tail}${hint ? `  ${hint}` : ""}`;
 	}
 }
 
