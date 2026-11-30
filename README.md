@@ -136,7 +136,7 @@ Open the run monitor:
 
 ![/subagent panel](./assets/subagent-panel.png)
 
-While this session has running (or just-finished) subagents, a one-line summary sits below the editor. With the editor empty, press `↓` to select it, then `Enter` to open it as a list + detail drawer; `↑↓` select a run, `Enter` opens that run in the panel's detail pane, and `Esc` returns to the editor. Other extensions' below-editor lines that share the selection (agent-workflow's runs) sit under it: `↓`/`↑` move between the lines. `/subagent widget off` hides it (and `on` brings it back); the choice is remembered across sessions.
+While this session has running (or just-finished) subagents, a one-line summary sits below the editor. With the editor empty, press `↓` to select it and `Enter` to open `/subagent panel` on the first shown run; `Esc` returns to the editor. Other extensions' below-editor lines that share the selection (agent-workflow's runs) sit under it: `↓`/`↑` move between the lines. `/subagent widget off` hides it (and `on` brings it back); the choice is remembered across sessions.
 
 ## Code API
 

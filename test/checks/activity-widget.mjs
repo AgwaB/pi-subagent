@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Below-editor activity widget: summary line, ↓ drawer navigation from an
-// empty editor, Enter opening the run in the panel detail pane, and the
+// Below-editor activity widget: summary line, ↓ selection from an empty
+// editor, Enter opening the panel on the first shown run, and the
 // run.json agent name the widget labels runs with.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -119,74 +119,38 @@ async function widgetUnitChecks() {
 
 	editor.text = "draft";
 	assert.equal(inputHandler(DOWN), undefined, "↓ with editor text stays in the editor");
-	assert.equal(widget.isExpanded(), false);
 	editor.text = "";
 	overlay = true;
 	assert.equal(inputHandler(DOWN), undefined, "↓ under an overlay is not taken");
 	overlay = false;
 	assert.equal(inputHandler("\u001b[1;1:3B"), undefined, "key release is ignored");
-	assert.equal(widget.isExpanded(), false);
+	assert.equal(focus.focusedKey(), undefined);
 
 	assert.deepEqual(inputHandler(DOWN), { consume: true }, "↓ from empty editor selects the line");
-	assert.equal(widget.isExpanded(), false, "↓ only selects; Enter opens");
 	assert.match(view(), /^▸ \S 1 subagent running · 1 done {2}enter to view$/);
+	assert.equal(component.render(100).length, 1, "selecting keeps one line");
 	assert.deepEqual(inputHandler(DOWN), { consume: true }, "↓ on the only line stays on it");
-	assert.equal(widget.isExpanded(), false);
-	assert.deepEqual(inputHandler(ENTER), { consume: true }, "Enter opens the drawer");
-	assert.equal(widget.isExpanded(), true);
-	let drawer = view();
-	assert.match(drawer, /Subagents/);
-	assert.match(drawer, /▸ \S+ reviewer/);
-	assert.match(drawer, /run_active/);
-	assert.match(drawer, /── run_active ─+\n    running · agent reviewer · headless · opus · \d+:\d\d\n ↑↓/, "details sit below the list");
-	assert.doesNotMatch(drawer, /run_old/, "long-finished runs are not shown");
-	for (const line of component.render(100))
-		assert.ok(stripAnsi(line).length <= 100, "drawer fits the width");
-	for (const line of component.render(40))
-		assert.ok(stripAnsi(line).length <= 40, "narrow drawer fits the width");
-
-	assert.deepEqual(inputHandler(DOWN), { consume: true });
-	drawer = view();
-	assert.match(drawer, /▸ \S+ scout/);
-	assert.match(drawer, /run_done/);
-	assert.deepEqual(inputHandler(DOWN), { consume: true }, "↓ at the bottom stays put");
-	assert.match(view(), /▸ \S+ scout/);
-
-	assert.deepEqual(inputHandler(ENTER), { consume: true });
-	assert.equal(widget.isExpanded(), false, "Enter folds the drawer");
-	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.deepEqual(opened, ["run_done"], "Enter opens the selected run");
-
-	assert.equal(focus.focusedKey(), undefined, "opening a run returns to the editor");
-	inputHandler(DOWN);
-	inputHandler(ENTER);
-	assert.deepEqual(inputHandler(UP), { consume: true }, "↑ at the top folds back to the line");
-	assert.equal(widget.isExpanded(), false);
 	assert.equal(focus.focusedKey(), widgetModule.ACTIVITY_WIDGET_KEY);
+	assert.deepEqual(inputHandler(ENTER), { consume: true }, "Enter opens the panel");
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.deepEqual(opened, ["run_active"], "on the first shown run");
+	assert.equal(focus.focusedKey(), undefined, "the editor has focus after the panel");
+	assert.equal(component.render(100).length, 1, "no drawer below the editor");
+
+	inputHandler(DOWN);
 	assert.deepEqual(inputHandler(UP), { consume: true }, "↑ from the line returns to the editor");
 	assert.equal(focus.focusedKey(), undefined);
-
 	inputHandler(DOWN);
-	inputHandler(ENTER);
-	assert.deepEqual(inputHandler(ESC), { consume: true });
-	assert.equal(widget.isExpanded(), false, "Esc returns to the editor");
+	assert.deepEqual(inputHandler(ESC), { consume: true }, "Esc returns to the editor");
 	assert.equal(focus.focusedKey(), undefined);
 	inputHandler(DOWN);
-	assert.deepEqual(inputHandler(ESC), { consume: true }, "Esc on the line returns to the editor");
-	assert.equal(focus.focusedKey(), undefined);
-
-	inputHandler(DOWN);
-	inputHandler(ENTER);
 	assert.equal(inputHandler("a"), undefined, "typing goes to the editor");
-	assert.equal(widget.isExpanded(), false);
 	assert.equal(focus.focusedKey(), undefined);
 
 	inputHandler(DOWN);
-	inputHandler(ENTER);
 	const dialog = {};
 	tui.getFocusedComponent = () => dialog;
 	assert.equal(inputHandler(DOWN), undefined, "keys pass through once focus leaves the editor");
-	assert.equal(widget.isExpanded(), false);
 	assert.equal(focus.focusedKey(), undefined);
 	tui.getFocusedComponent = () => editor;
 
@@ -201,6 +165,7 @@ async function widgetUnitChecks() {
 
 async function manyRunsAndKeyVariantChecks() {
 	const runs = [];
+	const opened = [];
 	for (let index = 0; index < 9; index += 1)
 		runs.push(
 			makeRun({
@@ -243,7 +208,9 @@ async function manyRunsAndKeyVariantChecks() {
 		},
 		{
 			load: async () => [...runs].reverse(),
-			openRun: async () => {},
+			openRun: async (run) => {
+				opened.push(run.runId);
+			},
 			now: () => NOW,
 			timers: false,
 		},
@@ -259,21 +226,12 @@ async function manyRunsAndKeyVariantChecks() {
 
 	// Kitty keyboard protocol forms of ↓ / Enter / Esc.
 	assert.deepEqual(inputHandler("\u001b[1;1B"), { consume: true }, "kitty ↓ selects the line");
-	assert.deepEqual(inputHandler("\u001b[13u"), { consume: true }, "kitty Enter opens the drawer");
-	let drawer = view();
-	assert.match(drawer, /▸ \S+ worker-0/, "same-start runs keep a stable order");
-	assert.match(drawer, /1-6 of 11 · ↑↓ to scroll/);
-	for (let index = 0; index < 10; index += 1) inputHandler("\u001b[B");
-	drawer = view();
-	assert.match(drawer, /6-11 of 11 · ↑↓ to scroll/, "list window follows the selection");
-	assert.match(drawer, /▸ ■ run_cancelled|▸ ✗ run_failed/);
-	assert.match(drawer, /run_failed/);
-	assert.deepEqual(inputHandler("\u001b[27u"), { consume: true }, "kitty Esc folds the drawer");
-	assert.equal(widget.isExpanded(), false);
+	assert.deepEqual(inputHandler("\u001b[27u"), { consume: true }, "kitty Esc returns to the editor");
+	assert.equal(focus.focusedKey(), undefined);
 	inputHandler("\u001b[B");
-	inputHandler("\u001b[13u");
-	assert.deepEqual(inputHandler("\u001b[13u"), { consume: true }, "kitty Enter opens the run");
-	assert.equal(widget.isExpanded(), false);
+	assert.deepEqual(inputHandler("\u001b[13u"), { consume: true }, "kitty Enter opens the panel");
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.deepEqual(opened, ["run_many_0"], "same-start runs keep a stable order; the first opens");
 	widget.dispose();
 }
 
@@ -283,6 +241,7 @@ async function manyRunsAndKeyVariantChecks() {
  * and Enter opens only the selected widget.
  */
 async function sharedFocusChecks() {
+	const opened = [];
 	let factory;
 	let inputHandler;
 	const widget = new widgetModule.ActivityWidget(
@@ -299,7 +258,9 @@ async function sharedFocusChecks() {
 		},
 		{
 			load: async () => [makeRun({ runId: "run_shared", agent: "scout" })],
-			openRun: async () => {},
+			openRun: async (run) => {
+				opened.push(run.runId);
+			},
 			now: () => NOW,
 			timers: false,
 		},
@@ -335,12 +296,12 @@ async function sharedFocusChecks() {
 	assert.ok(otherRenders > 0, "the other widget redraws its selection");
 	assert.match(view(), /^  \S 1 subagent running$/, "no marker or hint while the other line is selected");
 	assert.equal(press(ENTER), "other-enter", "Enter goes to the selected widget");
-	assert.equal(widget.isExpanded(), false);
+	assert.deepEqual(opened, []);
 	assert.equal(press(UP), "other");
 	assert.equal(focus.focusedKey(), widgetModule.ACTIVITY_WIDGET_KEY, "↑ comes back to this line");
 	assert.equal(press(ENTER), "subagent");
-	assert.equal(widget.isExpanded(), true);
-	assert.equal(press(ESC), "subagent");
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.deepEqual(opened, ["run_shared"], "Enter on this line opens the panel");
 	focus.leaveFocus("other-widget");
 	widget.dispose();
 	assert.equal(focus.focusedKey(), undefined);
@@ -613,9 +574,9 @@ console.log(
 			status: "passed",
 			covered: [
 				"collapsed summary line",
-				"↓ only from an empty focused editor; ↓ selects, Enter opens",
-				"drawer ↑↓ / Enter / Esc / type-through",
-				"many runs: stable order and scroll window",
+				"↓ only from an empty focused editor; ↓ selects, Enter opens the panel",
+				"Esc / ↑ / type-through return to the editor",
+				"many runs: stable order",
 				"cancelled counted apart from failed",
 				"kitty keyboard ↓ / Enter / Esc",
 				"↓/↑ between cooperating widget lines, Enter only on the selected one",
