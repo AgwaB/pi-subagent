@@ -18,10 +18,20 @@ import {
 	type SessionActivityLoader,
 	showSubagentPanel,
 } from "./panel.ts";
+import {
+	firstFocusKey,
+	focusedKey,
+	joinFocus,
+	leaveFocus,
+	moveFocus,
+	setFocus,
+} from "./below-editor-focus.ts";
 import { onRunLocatorWritten } from "./orchestrate/run-ref.ts";
 import { readPreferences, writePreferences } from "./preferences.ts";
 
 export const ACTIVITY_WIDGET_KEY = "subagent-activity";
+/** Highest of the cooperating below-editor widgets (agent-workflow's sits below). */
+const FOCUS_RANK = 100;
 const POLL_MS = 1_500;
 const SPINNER_MS = 120;
 /** Finished runs stay in the widget this long after they complete. */
@@ -109,8 +119,10 @@ function runStatusText(run: ActivityRun): string {
 /**
  * Below-editor widget listing the current session's running and just-finished
  * subagent runs. Collapsed it is one summary line; with an empty editor, ↓
- * expands it into a list + detail drawer navigated with ↑↓, where Enter opens
- * the run in the /subagent panel detail pane and Esc returns to the editor.
+ * selects it (and ↓/↑ move to other cooperating widget lines, see
+ * below-editor-focus.ts), Enter expands it into a list + detail drawer
+ * navigated with ↑↓, where Enter opens the run in the /subagent panel detail
+ * pane and Esc returns to the editor.
  */
 export class ActivityWidget {
 	private runs: ActivityRun[] = [];
@@ -192,23 +204,54 @@ export class ActivityWidget {
 			return undefined;
 		if (isKeyRelease(data)) return undefined;
 		const editor = this.focusedEditor();
-		if (!this.expanded) {
+		if (this.expanded) return this.handleDrawerInput(data, editor);
+		const focused = focusedKey();
+		if (focused === undefined) {
 			if (
 				editor !== undefined &&
 				isArrowKey(data, "down") &&
 				editor.getText().length === 0 &&
 				editor.isShowingAutocomplete?.() !== true
 			) {
-				this.expanded = true;
-				this.selectedKey = this.shown[0]?.key;
-				this.requestRender();
+				setFocus(firstFocusKey());
 				return { consume: true };
 			}
 			return undefined;
 		}
+		// Another widget's line is selected: its listener handles the keys.
+		if (focused !== ACTIVITY_WIDGET_KEY) return undefined;
+		// A dialog or panel took focus: give the selection back and leave its keys alone.
+		if (editor === undefined) {
+			setFocus(undefined);
+			return undefined;
+		}
+		if (isArrowKey(data, "down") || isArrowKey(data, "up")) {
+			moveFocus(ACTIVITY_WIDGET_KEY, isArrowKey(data, "down") ? "down" : "up");
+			return { consume: true };
+		}
+		if (isEnterKey(data)) {
+			this.expanded = true;
+			this.selectedKey = this.shown[0]?.key;
+			this.requestRender();
+			return { consume: true };
+		}
+		if (isEscapeKey(data)) {
+			setFocus(undefined);
+			return { consume: true };
+		}
+		// Any other key goes back to the editor.
+		setFocus(undefined);
+		return undefined;
+	}
+
+	private handleDrawerInput(
+		data: string,
+		editor: EditorLike | undefined,
+	): InputResult {
 		// A dialog or panel took focus: fold away and leave its keys alone.
 		if (editor === undefined) {
 			this.collapse();
+			setFocus(undefined);
 			return undefined;
 		}
 		const index = Math.max(
@@ -216,6 +259,7 @@ export class ActivityWidget {
 			this.shown.findIndex((run) => run.key === this.selectedKey),
 		);
 		if (isArrowKey(data, "up")) {
+			// Past the first row: back to this widget's line.
 			if (index === 0) this.collapse();
 			else this.select(index - 1);
 			return { consume: true };
@@ -227,6 +271,7 @@ export class ActivityWidget {
 		if (isEnterKey(data)) {
 			const run = this.shown[index];
 			this.collapse();
+			setFocus(undefined);
 			if (run !== undefined)
 				void this.options
 					.openRun(run)
@@ -236,10 +281,12 @@ export class ActivityWidget {
 		}
 		if (isEscapeKey(data)) {
 			this.collapse();
+			setFocus(undefined);
 			return { consume: true };
 		}
 		// Any other key goes back to the editor.
 		this.collapse();
+		setFocus(undefined);
 		return undefined;
 	}
 
@@ -322,6 +369,10 @@ export class ActivityWidget {
 	private install(): void {
 		if (this.installed) return;
 		this.installed = true;
+		joinFocus(ACTIVITY_WIDGET_KEY, {
+			rank: FOCUS_RANK,
+			requestRender: () => this.requestRender(),
+		});
 		this.host.ui.setWidget(
 			ACTIVITY_WIDGET_KEY,
 			(tui, theme) => {
@@ -341,6 +392,7 @@ export class ActivityWidget {
 	private uninstall(): void {
 		if (!this.installed) return;
 		this.installed = false;
+		leaveFocus(ACTIVITY_WIDGET_KEY);
 		this.tui = undefined;
 		try {
 			this.host.ui.setWidget(ACTIVITY_WIDGET_KEY, undefined, {
@@ -415,7 +467,15 @@ export class ActivityWidget {
 		if (cancelled > 0)
 			counts.push(style(this.theme, "warning", `${cancelled} cancelled`));
 		const tail = counts.length > 0 ? ` ${style(this.theme, "muted", "·")} ${counts.join(style(this.theme, "muted", " · "))}` : "";
-		return ` ${head}${tail}  ${style(this.theme, "dim", "↓")} ${style(this.theme, "muted", "to view")}`;
+		const focused = focusedKey();
+		const selected = focused === ACTIVITY_WIDGET_KEY;
+		const marker = selected ? style(this.theme, "accent", "▸") : " ";
+		const hint = selected
+			? `${style(this.theme, "dim", "enter")} ${style(this.theme, "muted", "to view")}`
+			: focused === undefined && firstFocusKey() === ACTIVITY_WIDGET_KEY
+				? `${style(this.theme, "dim", "↓")} ${style(this.theme, "muted", "to select")}`
+				: "";
+		return `${marker} ${head}${tail}${hint ? `  ${hint}` : ""}`;
 	}
 
 	private listWindow(): { runs: ActivityRun[]; start: number } {
