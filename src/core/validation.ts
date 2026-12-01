@@ -4,6 +4,7 @@ import {
 	BACKENDS,
 	EXECUTION_MODES,
 	ON_COMPLETE_ACTIONS,
+	SPEED_TIERS,
 	THINKING_LEVELS,
 	WORKSPACE_MODES,
 	WORKTREE_POLICIES,
@@ -12,6 +13,7 @@ import {
 	isBackend,
 	isExecutionMode,
 	isOnCompleteAction,
+	isSpeedTier,
 	isThinkingLevel,
 	isWorktreePolicy,
 	isWorkspaceMode,
@@ -165,6 +167,18 @@ function validateThinkingAliases(
 		);
 	}
 	return first;
+}
+
+function validateSpeed(
+	value: unknown,
+	fieldName: string,
+	backend: ResolvedBackend | undefined,
+): ResolveInput["speed"] | ResolveValidationResult {
+	if (value === undefined || isSpeedTier(value)) return value;
+	return failure(
+		`unsupported ${fieldName} ${formatValue(value)}; supported speeds are ${formatOptions(SPEED_TIERS)}.`,
+		backend,
+	);
 }
 
 function validateStringArray(
@@ -420,6 +434,10 @@ function validateTaskItem(
 	const thinking = validateThinkingAliases(value, fieldName, backend);
 	if (thinking && typeof thinking !== "string") return thinking;
 	if (thinking !== undefined) task.thinking = thinking;
+
+	const speed = validateSpeed(value.speed, `${fieldName}.speed`, backend);
+	if (speed && typeof speed !== "string") return speed;
+	if (speed !== undefined) task.speed = speed;
 
 	return task;
 }
@@ -810,6 +828,10 @@ export function validateResolveInput(
 	const thinking = validateThinkingAliases(raw, "input", backendForKnownFailure);
 	if (thinking && typeof thinking !== "string") return thinking;
 	if (thinking !== undefined) input.thinking = thinking;
+
+	const speed = validateSpeed(raw.speed, "speed", backendForKnownFailure);
+	if (speed && typeof speed !== "string") return speed;
+	if (speed !== undefined) input.speed = speed;
 
 	const requested = backend ?? "auto";
 	const sandboxed = input.sandbox !== undefined && input.sandbox !== null;

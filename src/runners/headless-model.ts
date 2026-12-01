@@ -27,6 +27,7 @@ import type {
 	AgentScope,
 	FailureKind,
 	SandboxInput,
+	SpeedTier,
 	Status,
 	ThinkingLevel,
 	ToolResultBudgetInput,
@@ -67,6 +68,8 @@ export interface RunHeadlessModelOptions {
 	workspace?: Partial<ResultWorkspace>;
 	model?: string;
 	thinking?: ThinkingLevel;
+	/** Provider speed tier: passed as the child's --fast / --ultrafast extension flag. */
+	speed?: SpeedTier;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];
@@ -624,6 +627,7 @@ export function buildPiArgv(
 	}
 	if (model !== undefined) argv.push("--model", model);
 	if (thinking !== undefined) argv.push("--thinking", thinking);
+	if (options.speed !== undefined) argv.push(`--${options.speed}`);
 	if (tools !== undefined && tools.length > 0)
 		argv.push("--tools", tools.join(","));
 	else if (tools !== undefined) argv.push("--no-tools");

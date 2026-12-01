@@ -312,6 +312,7 @@ The locator index is only a pointer for finding runs across cwd boundaries. `run
 | `cancelSiblingsOnFailure` | For synchronous parallel runs, abort already-running siblings after the first failed result; implies fail-fast scheduling. |
 | `model` | Select a Pi model/provider for model-backed workers. |
 | `thinking` / `thinkingLevel` / `reasoningLevel` | Set the reasoning level. |
+| `speed` | `"fast"` or `"ultrafast"`: start the child with the `--fast` / `--ultrafast` Pi flag. An extension in the child must register that flag (an OpenAI fast-mode extension maps it to `service_tier` priority / ultrafast on models that offer it, e.g. ultrafast only on `openai-codex/gpt-6.2-sol`); without one the run fails (`Unknown option`) rather than running at the normal tier. Needs an out-of-process child: `auto` then picks `headless`, and `backend: "inline"` is refused (inline children never start extensions). Faster tiers use more of the provider's usage. May be set top-level or per task; omit for the normal tier. |
 | `tools` | Tool allowlist. With a named agent this may only narrow agent-declared tools; it cannot expand authority. For agentless runs it sets the full tool allowlist. |
 | `roleContext` | Add one-off role instructions without creating an agent file. |
 | `agentScope` | Restrict agent lookup to `auto`, `global`, or `project`. |
