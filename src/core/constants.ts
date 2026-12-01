@@ -51,6 +51,12 @@ export const THINKING_LEVELS = [
 	"xhigh",
 	"max",
 ] as const;
+/**
+ * Provider speed tier for the child. Each maps to the boolean Pi extension flag of the same name
+ * (`--fast`, `--ultrafast`), which an extension in the child must register (an OpenAI fast-mode
+ * extension maps them to `service_tier` priority / ultrafast for the models that offer them).
+ */
+export const SPEED_TIERS = ["fast", "ultrafast"] as const;
 
 export type Backend = (typeof BACKENDS)[number];
 export type ResolvedBackend = (typeof RESOLVED_BACKENDS)[number];
@@ -91,6 +97,7 @@ export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
 export type WorktreePolicy = (typeof WORKTREE_POLICIES)[number];
 export type OnCompleteAction = (typeof ON_COMPLETE_ACTIONS)[number];
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+export type SpeedTier = (typeof SPEED_TIERS)[number];
 
 export interface SandboxOptionsInput {
 	/**
@@ -145,6 +152,7 @@ export interface SubagentTaskInput {
 	model?: string;
 	sessionId?: string;
 	thinking?: ThinkingLevel;
+	speed?: SpeedTier;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];
@@ -182,6 +190,7 @@ export interface ResolveInput {
 	timeoutMs?: number;
 	model?: string;
 	thinking?: ThinkingLevel;
+	speed?: SpeedTier;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];
@@ -256,4 +265,8 @@ export function isOnCompleteAction(value: unknown): value is OnCompleteAction {
 
 export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return isOneOf(THINKING_LEVELS, value);
+}
+
+export function isSpeedTier(value: unknown): value is SpeedTier {
+	return isOneOf(SPEED_TIERS, value);
 }

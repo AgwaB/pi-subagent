@@ -16,6 +16,7 @@ import {
 	BACKENDS,
 	EXECUTION_MODES,
 	ON_COMPLETE_ACTIONS,
+	SPEED_TIERS,
 	THINKING_LEVELS,
 	WORKSPACE_MODES,
 	WORKTREE_POLICIES,
@@ -88,6 +89,7 @@ const SUPPORTED_KEYS = new Set([
 	"thinking",
 	"thinkingLevel",
 	"reasoningLevel",
+	"speed",
 	"action",
 	"runId",
 	"attemptId",
@@ -123,6 +125,13 @@ const SANDBOX_SCHEMA = Type.Union(
 			"true = offline OS sandbox; { allowedDomains: [...] } = sandbox with explicit network egress; false/null = no sandbox.",
 	},
 );
+const SPEED_SCHEMA = Type.Union(
+	SPEED_TIERS.map((value) => Type.Literal(value)),
+	{
+		description:
+			'Provider speed tier for the child: "fast" or "ultrafast" passes the --fast / --ultrafast Pi flag, which an extension in the child must provide (e.g. OpenAI fast mode: service_tier priority / ultrafast on models that offer it; ultrafast only on gpt-6.2-sol). Runs out of process (auto picks headless; inline is refused). Costs more usage. Omit for the normal tier.',
+	},
+);
 const SUBAGENT_TASK_SCHEMA = Type.Object({
 	agent: Type.Optional(Type.String({ minLength: 1 })),
 	task: Type.Optional(Type.String({ minLength: 1 })),
@@ -139,6 +148,7 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 	thinking: Type.Optional(
 		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value))),
 	),
+	speed: Type.Optional(SPEED_SCHEMA),
 	tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
 	systemPrompt: Type.Optional(Type.String({ minLength: 1 })),
 	skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
@@ -1101,6 +1111,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 					{ description: "Alias for thinking." },
 				),
 			),
+			speed: Type.Optional(SPEED_SCHEMA),
 			action: Type.Optional(
 				Type.Union(
 					[

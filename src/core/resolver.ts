@@ -39,10 +39,19 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
       "inline",
     );
   }
+  // Inline children never get session_start, so an extension cannot act on --fast/--ultrafast.
+  const speed = input.speed ?? input.tasks?.find((task) => task.speed !== undefined)?.speed;
+  if (requested === "inline" && speed !== undefined) {
+    return failed(
+      `speed "${speed}" needs an out-of-process child: inline sessions do not start extensions, so the --${speed} flag would not apply. Use backend headless (or auto) or tmux.`,
+      "inline",
+    );
+  }
   if (requested !== "auto") return completed(requested);
 
   if (input.visible) return completed("tmux");
   if (input.sandbox) return completed("headless");
+  if (speed !== undefined) return completed("headless");
   if (isolation !== undefined) return completed("headless");
   return completed("inline");
 }

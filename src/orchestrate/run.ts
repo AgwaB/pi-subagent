@@ -712,6 +712,7 @@ export async function runPreparedSubagentExecution(
 			confirmProjectAgents: input.confirmProjectAgents,
 			model: input.model,
 			thinking: input.thinking,
+			speed: input.speed,
 			tools: effectiveTools,
 			systemPrompt: input.systemPrompt,
 			skills: input.skills,

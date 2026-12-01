@@ -59,6 +59,7 @@ const probeValues = {
 	thinking: "low",
 	thinkingLevel: "low",
 	reasoningLevel: "low",
+	speed: "fast",
 };
 const lifecycleKeys = new Set([
 	"action",
