@@ -1567,7 +1567,7 @@ export class SubagentPanel implements Component {
 			this.cycleScope(-1);
 			return;
 		}
-		if (isEnterKey(data) || isArrowKey(data, "right")) {
+		if (isEnterKey(data)) {
 			if (this.selected() !== undefined) this.openView("detail");
 			return;
 		}

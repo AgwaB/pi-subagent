@@ -608,7 +608,9 @@ async function main() {
 			"panel should not read nonexistent root-level thinking metadata",
 		);
 
-		// Enter opens the detail view; i, o and esc move between views.
+		// Only Enter opens the detail view; i, o and esc move between views.
+		component.handleInput("\u001b[C");
+		assert.match(renderText(component), /Subagents · this workspace/, "→ does not open the detail");
 		component.handleInput("\r");
 		await waitFor(
 			() => /Children/.test(renderText(component)),
