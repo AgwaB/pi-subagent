@@ -169,6 +169,33 @@ emit({ type: "message_end", message: { role: "assistant", provider: "fake", mode
 		panel.handleInput("\u001b");
 		panel.handleInput("\u001b");
 
+		// Pi keeps PageUp/PageDown for itself; Space/b, Ctrl+D/U and g/G page.
+		await writeFile(
+			join(doneDir, "output.log"),
+			Array.from({ length: 80 }, (_, index) => `output line ${index + 1}`).join("\n"),
+		);
+		await select("scout");
+		panel.handleInput("\r");
+		panel.handleInput("o");
+		await waitFor(() => /output line 1\n/.test(view()), "long output view");
+		const position = () => /scroll · (\d+-\d+\/\d+)/.exec(view())?.[1];
+		assert.equal(position(), "1-26/80");
+		for (const [key, expected] of [
+			[" ", "27-52/80"],
+			["b", "1-26/80"],
+			["\u0004", "27-52/80"],
+			["\u0015", "1-26/80"],
+			["G", "55-80/80"],
+			["g", "1-26/80"],
+			["\u001b[4~", "55-80/80"],
+			["\u001b[1~", "1-26/80"],
+		]) {
+			panel.handleInput(key);
+			assert.equal(position(), expected, `key ${JSON.stringify(key)}`);
+		}
+		panel.handleInput("\u001b");
+		panel.handleInput("\u001b");
+
 		// Files a child could plant: a symlink is not followed, a FIFO cannot
 		// block the panel, and terminal escapes in run.json never render.
 		const secret = join(root, "secret.txt");
@@ -213,6 +240,7 @@ emit({ type: "message_end", message: { role: "assistant", provider: "fake", mode
 					"run.json model/thinking/speed",
 					"list task line, result/error preview, model line with usage",
 					"detail task/result/error, session id redaction, stderr view",
+					"space/b, ctrl+d/u and g/G page a long view",
 					"no symlink following, no FIFO blocking, no escapes from run.json",
 				],
 			},

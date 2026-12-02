@@ -302,10 +302,20 @@ function isTabKey(data: string): boolean {
 	return data === "\t" || data === "tab" || data === "\u001b[9u";
 }
 
+/**
+ * Pi keeps PageUp/PageDown for its own scrolling (a custom component never
+ * receives them), so Space/b and Ctrl+D/Ctrl+U page too.
+ */
 function isPageKey(data: string, direction: "up" | "down"): boolean {
 	if (direction === "up")
-		return data === "pageup" || data === "pgup" || data === "\u001b[5~";
-	return data === "pagedown" || data === "pgdown" || data === "\u001b[6~";
+		return ["b", "\u0015", "pageup", "pgup", "\u001b[5~"].includes(data);
+	return [" ", "\u0004", "pagedown", "pgdown", "\u001b[6~"].includes(data);
+}
+
+function isEdgeKey(data: string, edge: "top" | "bottom"): boolean {
+	if (edge === "top")
+		return ["g", "home", "\u001b[1~", "\u001b[H", "\u001bOH"].includes(data);
+	return ["G", "end", "\u001b[4~", "\u001b[F", "\u001bOF"].includes(data);
 }
 
 export function isArrowKey(
@@ -1503,6 +1513,8 @@ export class SubagentPanel implements Component {
 		else if (isArrowKey(data, "down") || data === "j") this.scrollBy(1);
 		else if (isPageKey(data, "up")) this.scrollBy(-this.bodyHeight());
 		else if (isPageKey(data, "down")) this.scrollBy(this.bodyHeight());
+		else if (isEdgeKey(data, "top")) this.scrollBy(-Number.MAX_SAFE_INTEGER);
+		else if (isEdgeKey(data, "bottom")) this.scrollBy(Number.MAX_SAFE_INTEGER);
 	}
 
 	render(width: number): string[] {
@@ -2017,7 +2029,7 @@ export class SubagentPanel implements Component {
 		const shown = body.slice(this.scroll, this.scroll + height);
 		const position =
 			body.length > height
-				? ` · ↑↓ ${this.scroll + 1}-${this.scroll + shown.length}/${body.length}`
+				? ` · ↑↓ space scroll · ${this.scroll + 1}-${this.scroll + shown.length}/${body.length}`
 				: "";
 		return [
 			header,
