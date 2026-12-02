@@ -16,7 +16,9 @@ import type {
 	ExecutionMode,
 	FailureKind,
 	ResolvedBackend,
+	SpeedTier,
 	Status,
+	ThinkingLevel,
 } from "../core/constants.ts";
 import type {
 	ArtifactRef,
@@ -125,6 +127,10 @@ export interface RunRecord {
 	parentSessionId?: string;
 	/** Requested agent name, for display only. */
 	agent?: string;
+	/** Requested model, thinking level and speed tier, for display only. */
+	model?: string;
+	thinking?: ThinkingLevel;
+	speed?: SpeedTier;
 	mode: ExecutionMode;
 	status: Status;
 	failureKind: FailureKind | null;
@@ -187,6 +193,9 @@ export interface BeginRunOptions extends RunRef {
 	correlationId?: string;
 	parentSessionId?: string;
 	agent?: string;
+	model?: string;
+	thinking?: ThinkingLevel;
+	speed?: SpeedTier;
 	activeAttemptId?: string | null;
 	attempts?: Array<
 		Pick<RunAttemptRecord, "attemptId"> & Partial<RunAttemptRecord>
@@ -622,6 +631,24 @@ function v1TasksToAttempts(
 	);
 }
 
+/** Display-only launch fields that `existing` does not record yet. */
+function displayLaunchFields(
+	existing: Pick<RunRecord, "model" | "thinking" | "speed">,
+	options: Pick<BeginRunOptions, "model" | "thinking" | "speed">,
+): Pick<RunRecord, "model" | "thinking" | "speed"> {
+	return {
+		...(existing.model === undefined && typeof options.model === "string"
+			? { model: options.model }
+			: {}),
+		...(existing.thinking === undefined && options.thinking !== undefined
+			? { thinking: options.thinking }
+			: {}),
+		...(existing.speed === undefined && options.speed !== undefined
+			? { speed: options.speed }
+			: {}),
+	};
+}
+
 export async function beginRunRecord(
 	options: BeginRunOptions,
 ): Promise<RunRecord> {
@@ -667,6 +694,7 @@ export async function beginRunRecord(
 							? {}
 							: { parentSessionId: options.parentSessionId }),
 						...(options.agent === undefined ? {} : { agent: options.agent }),
+						...displayLaunchFields({}, options),
 						mode: options.mode,
 						status: attempts.length > 0 ? aggregate.status : "pending",
 						failureKind: attempts.length > 0 ? aggregate.failureKind : null,
@@ -695,6 +723,7 @@ export async function beginRunRecord(
 						...(existing.agent === undefined && options.agent !== undefined
 							? { agent: options.agent }
 							: {}),
+						...displayLaunchFields(existing, options),
 						mode: existing.mode ?? options.mode,
 						backend: existing.backend ?? options.backend,
 						dependency: existing.dependency ?? options.dependency ?? null,

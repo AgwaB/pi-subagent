@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { loadAgentByName, type AgentDefinition } from "../agents.ts";
 import {
 	appendRunEvent,
@@ -23,6 +24,7 @@ import {
 	type SubagentTaskInput,
 } from "../core/constants.ts";
 import { resolveBackend } from "../core/resolver.ts";
+import { DURABLE_WORKER_TASK_FILE } from "../durable-worker-payload.ts";
 import { runHeadlessModel } from "../runners/headless-model.ts";
 import { runInlineModel } from "../runners/inline.ts";
 import { runTmuxModel } from "../runners/tmux.ts";
@@ -259,6 +261,9 @@ async function writeParallelErrorResult(options: {
 		correlationId: options.taskInput.correlationId,
 		parentSessionId: options.taskInput.parentSessionId,
 		agent: options.taskInput.agent,
+		model: options.taskInput.model,
+		thinking: options.taskInput.thinking,
+		speed: options.taskInput.speed,
 		activeAttemptId: options.attemptId,
 		attempts: [
 			{
@@ -532,6 +537,27 @@ async function writeOwnedExecutionFailure(
 	return result;
 }
 
+/**
+ * Keep the task text next to the attempt so `/subagent panel` can show it.
+ * Durable workers already wrote it with their payload; display only, so a
+ * failed write never fails the run.
+ */
+async function recordAttemptTask(
+	runRef: { cwd: string; runId: string; runsDir?: string },
+	attemptId: string,
+	task: unknown,
+): Promise<void> {
+	if (typeof task !== "string" || task.length === 0) return;
+	try {
+		const store = await createAttemptArtifactStore({ ...runRef, attemptId });
+		await writeFile(join(store.attemptDir, DURABLE_WORKER_TASK_FILE), task, {
+			flag: "wx",
+		});
+	} catch {
+		// Already written by a durable worker, or not writable.
+	}
+}
+
 export async function runPreparedSubagentExecution(
 	prepared: PreparedSubagentExecution,
 	options: Pick<RunSubagentTaskOptions, "signal"> & {
@@ -563,6 +589,9 @@ export async function runPreparedSubagentExecution(
 		correlationId: input.correlationId,
 		parentSessionId: input.parentSessionId,
 		agent: input.agent,
+		model: input.model ?? agentDefinition?.model,
+		thinking: input.thinking ?? agentDefinition?.thinking,
+		speed: input.speed,
 		attempts: [],
 	});
 	const runningRecord = await upsertRunAttempt({
@@ -597,6 +626,7 @@ export async function runPreparedSubagentExecution(
 		parentSessionId: input.parentSessionId,
 		correlationId: input.correlationId,
 	}).catch(() => undefined);
+	await recordAttemptTask(runRef, attemptId, input.task);
 
 	try {
 		const cwd = workspace.cwd;

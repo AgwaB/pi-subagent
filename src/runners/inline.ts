@@ -21,6 +21,7 @@ import {
 	detectContextLengthExceeded,
 	sumUsageValues,
 } from "./headless-model.ts";
+import { AttemptActivityRecorder } from "./activity.ts";
 import {
 	flushToolCallTelemetry,
 	ToolCallTelemetryCollector,
@@ -658,6 +659,7 @@ export async function runInlineModel(
 		options.captureToolCalls === true
 			? new ToolCallTelemetryCollector()
 			: undefined;
+	const activity = new AttemptActivityRecorder(store.attemptDir, cwd);
 
 	try {
 		const { module: piSdk, source } = await importPiSdk();
@@ -691,6 +693,7 @@ export async function runInlineModel(
 
 		const unsubscribe = session.subscribe?.((event) => {
 			toolCallTelemetry?.processEvent(event);
+			activity.processEvent(event);
 			stdoutText += maybeTextDelta(event);
 			const agentEndText = maybeAssistantTextFromAgentEnd(event);
 			if (agentEndText.length > 0) outputText = agentEndText;
@@ -712,6 +715,7 @@ export async function runInlineModel(
 			assistantMetadata = assistantMetadataFromMessages(session.messages);
 			if (typeof unsubscribe === "function") unsubscribe();
 			session.dispose?.();
+			await activity.flush();
 		}
 
 		// The SDK can resolve prompt() after a provider error has been finalized

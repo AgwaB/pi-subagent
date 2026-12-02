@@ -65,7 +65,8 @@ export interface ActivityWidgetHost {
 
 export interface ActivityWidgetOptions {
 	load: () => Promise<ActivityRun[]>;
-	openRun: (run: ActivityRun) => Promise<void>;
+	/** `detail`: open the run's detail view instead of the list. */
+	openRun: (run: ActivityRun, options: { detail: boolean }) => Promise<void>;
 	now?: () => number;
 	/** Tests drive refreshes and rendering by hand. */
 	timers?: boolean;
@@ -87,7 +88,8 @@ function plural(count: number, word: string): string {
  * Below-editor widget summarising the current session's running and
  * just-finished subagent runs in one line. With an empty editor, ↓ selects it
  * (↓/↑ move to other cooperating widget lines, see below-editor-focus.ts) and
- * Enter opens the /subagent panel on the first shown run; Esc returns to the
+ * Enter opens the /subagent panel: the run's detail when one run is shown,
+ * otherwise the list with the first shown run selected. Esc returns to the
  * editor.
  */
 export class ActivityWidget {
@@ -191,10 +193,11 @@ export class ActivityWidget {
 		if (isEnterKey(data)) {
 			// The panel takes the screen; closing it returns to the editor.
 			const run = this.shown[0];
+			const detail = this.shown.length === 1;
 			setFocus(undefined);
 			if (run !== undefined)
 				void this.options
-					.openRun(run)
+					.openRun(run, { detail })
 					.catch(() => undefined)
 					.finally(() => void this.refresh());
 			return { consume: true };
@@ -422,7 +425,11 @@ export function registerActivityWidget(
 		loader = sessionLoader;
 		const current = new ActivityWidget(ctx, {
 			load: () => sessionLoader.load(),
-			openRun: (run) => showSubagentPanel(ctx, { runKey: run.key }),
+			openRun: (run, options) =>
+				showSubagentPanel(ctx, {
+					runKey: run.key,
+					view: options.detail ? "detail" : "list",
+				}),
 		});
 		widget = current;
 		// A resumed session (or a re-enabled widget) may have runs in flight.

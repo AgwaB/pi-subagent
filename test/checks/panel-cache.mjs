@@ -223,7 +223,7 @@ try {
 	await reload();
 	assert.match(
 		text(),
-		/run_done\s+done\+child/,
+		/! subagent\s+run_done/,
 		"events.jsonl change should render",
 	);
 
@@ -236,7 +236,7 @@ try {
 	await reload();
 	assert.match(
 		text(),
-		/run_done\s+failed\+child/,
+		/✗ subagent\s+run_done/,
 		"run.json change should render",
 	);
 

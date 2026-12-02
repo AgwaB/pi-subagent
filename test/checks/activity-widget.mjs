@@ -88,10 +88,12 @@ async function widgetUnitChecks() {
 		},
 	};
 	const opened = [];
+	const openedViews = [];
 	const widget = new widgetModule.ActivityWidget(host, {
 		load: async () => runs,
-		openRun: async (run) => {
+		openRun: async (run, options) => {
 			opened.push(run.runId);
+			openedViews.push(options.detail ? "detail" : "list");
 		},
 		now: () => NOW,
 		timers: false,
@@ -134,6 +136,7 @@ async function widgetUnitChecks() {
 	assert.deepEqual(inputHandler(ENTER), { consume: true }, "Enter opens the panel");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.deepEqual(opened, ["run_active"], "on the first shown run");
+	assert.deepEqual(openedViews, ["list"], "two shown runs open the list");
 	assert.equal(focus.focusedKey(), undefined, "the editor has focus after the panel");
 	assert.equal(component.render(100).length, 1, "no drawer below the editor");
 
@@ -166,6 +169,7 @@ async function widgetUnitChecks() {
 async function manyRunsAndKeyVariantChecks() {
 	const runs = [];
 	const opened = [];
+	const openedViews = [];
 	for (let index = 0; index < 9; index += 1)
 		runs.push(
 			makeRun({
@@ -208,8 +212,9 @@ async function manyRunsAndKeyVariantChecks() {
 		},
 		{
 			load: async () => [...runs].reverse(),
-			openRun: async (run) => {
+			openRun: async (run, options) => {
 				opened.push(run.runId);
+				openedViews.push(options.detail ? "detail" : "list");
 			},
 			now: () => NOW,
 			timers: false,
@@ -232,6 +237,7 @@ async function manyRunsAndKeyVariantChecks() {
 	assert.deepEqual(inputHandler("\u001b[13u"), { consume: true }, "kitty Enter opens the panel");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.deepEqual(opened, ["run_many_0"], "same-start runs keep a stable order; the first opens");
+	assert.deepEqual(openedViews, ["list"], "many shown runs open the list");
 	widget.dispose();
 }
 
@@ -242,6 +248,7 @@ async function manyRunsAndKeyVariantChecks() {
  */
 async function sharedFocusChecks() {
 	const opened = [];
+	const openedViews = [];
 	let factory;
 	let inputHandler;
 	const widget = new widgetModule.ActivityWidget(
@@ -258,8 +265,9 @@ async function sharedFocusChecks() {
 		},
 		{
 			load: async () => [makeRun({ runId: "run_shared", agent: "scout" })],
-			openRun: async (run) => {
+			openRun: async (run, options) => {
 				opened.push(run.runId);
+				openedViews.push(options.detail ? "detail" : "list");
 			},
 			now: () => NOW,
 			timers: false,
@@ -302,6 +310,7 @@ async function sharedFocusChecks() {
 	assert.equal(press(ENTER), "subagent");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.deepEqual(opened, ["run_shared"], "Enter on this line opens the panel");
+	assert.deepEqual(openedViews, ["detail"], "a single shown run opens its detail");
 	focus.leaveFocus("other-widget");
 	widget.dispose();
 	assert.equal(focus.focusedKey(), undefined);
@@ -389,15 +398,48 @@ async function registryAndPanelChecks() {
 			{ runKey: second.key },
 		);
 		const deadline = Date.now() + 2_000;
+		const selectedRow = (value) =>
+			value.split("\n").find((line) => line.startsWith("▸ ")) ?? "";
 		let text = "";
 		while (Date.now() < deadline) {
 			text = stripAnsi(component.render(140).join("\n"));
-			if (text.includes(`▸ ${secondId}`)) break;
+			if (selectedRow(text).includes("scout")) break;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		assert.match(selectedRow(text), /scout/, "panel opens the list with the chosen run selected");
+		component.handleInput("\r");
+		component.handleInput("i");
+		assert.match(
+			stripAnsi(component.render(140).join("\n")),
+			/^‹ scout · info$/m,
+			"enter on the chosen run reaches its detail",
+		);
+		component.dispose();
+
+		// One shown run: the widget's Enter opens its detail directly.
+		await panelModule.showSubagentPanel(
+			{
+				cwd,
+				mode: "tui",
+				hasUI: true,
+				sessionManager: { getSessionId: () => sessionId },
+				ui: {
+					notify() {},
+					async custom(factory) {
+						component = await factory({ requestRender() {} }, plainTheme, {}, () => {});
+					},
+				},
+			},
+			{ runKey: second.key, view: "detail" },
+		);
+		const detailDeadline = Date.now() + 2_000;
+		while (Date.now() < detailDeadline) {
+			text = stripAnsi(component.render(140).join("\n"));
+			if (/^‹ scout\s+● running/m.test(text)) break;
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
 		component.dispose();
-		assert.ok(text.includes(`▸ ${secondId}`), "panel opens with the chosen run selected");
-		assert.match(text, new RegExp(`Run ID\\s+${secondId}`), "panel shows the chosen run's detail");
+		assert.match(text, /^‹ scout\s+● running/m, "the panel opens on the run's detail");
 	} finally {
 		if (oldIndexDir === undefined) delete process.env.PI_SUBAGENT_RUN_INDEX_DIR;
 		else process.env.PI_SUBAGENT_RUN_INDEX_DIR = oldIndexDir;
@@ -580,7 +622,7 @@ console.log(
 				"cancelled counted apart from failed",
 				"kitty keyboard ↓ / Enter / Esc",
 				"↓/↑ between cooperating widget lines, Enter only on the selected one",
-				"Enter opens the run in the panel detail pane",
+				"Enter opens the list, or the detail when one run is shown",
 				"run.json agent name in the session loader",
 				"non-TUI sessions install nothing",
 				"/subagent widget on/off/toggle, remembered across restarts",
