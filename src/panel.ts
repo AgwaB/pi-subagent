@@ -51,7 +51,11 @@ const STDERR_TAIL_BYTES = 64 * 1024;
 const FULL_VIEW_BYTES = 2 * 1024 * 1024;
 const DETAIL_TASK_LINES = 6;
 const DETAIL_RESULT_LINES = 8;
-const DETAIL_STDERR_LINES = 3;
+/** The detail shows the last rows of stderr (one line can be huge). */
+const DETAIL_STDERR_ROWS = 6;
+/** A summary line keeps at most this many characters before clipping. */
+const SUMMARY_MAX_CHARS = 400;
+const ACTIVITY_READ_BYTES = 16 * 1024;
 const PANEL_MIN_LINES = 12;
 const PANEL_MAX_LINES = 30;
 const PANEL_RESERVED_TUI_LINES = 8;
@@ -142,6 +146,12 @@ interface TextFile {
 	lines: string[];
 	/** The file was larger than the bytes read. */
 	truncated: boolean;
+	/** Size and mtime when read; an unchanged file is not read again. */
+	stamp: string;
+	/** File size in bytes. */
+	size: number;
+	/** Not text (NUL bytes or mostly undecodable); `lines` is empty. */
+	binary: boolean;
 }
 
 interface PanelSnapshot {
@@ -217,11 +227,32 @@ function pad(text: string, width: number): string {
 		: text + " ".repeat(width - visible);
 }
 
+/** OSC (titles, hyperlinks) and DCS/APC/PM/SOS strings, with their payload. */
+const ESCAPE_STRING_PATTERN =
+	/\u001b[\]P_^X][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g;
+/** Two-character and nF escapes left after CSI removal (ESC 7, ESC (B, …). */
+const SHORT_ESCAPE_PATTERN = /\u001b[ -/]*[0-~]/g;
+
+/** Keep what a terminal shows for a line rewritten with \r (progress bars). */
+function lastCarriageSegment(line: string): string {
+	if (!line.includes("\r")) return line;
+	const segments = line.split("\r").filter((segment) => segment.length > 0);
+	return segments.at(-1) ?? "";
+}
+
 function sanitizeRunText(text: string, currentSessionId?: string): string {
-	let sanitized = stripAnsi(text)
-		.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
-		.replace(/\r/g, "")
-		// The host measures a tab as zero columns but the terminal draws up to 8.
+	let sanitized = stripAnsi(text.replace(ESCAPE_STRING_PATTERN, ""))
+		.replace(SHORT_ESCAPE_PATTERN, "")
+		.replace(/[\u2028\u2029]/g, "\n")
+		.split("\n")
+		.map(lastCarriageSegment)
+		.join("\n")
+		// C0/C1 controls, BOM, and bidi controls that could reorder what is shown.
+		.replace(
+			/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\ufeff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+			"",
+		)
+		// The host measures a tab as three columns but the terminal draws up to 8.
 		.replace(/\t/g, "  ");
 	if (currentSessionId && currentSessionId.length > 0)
 		sanitized = sanitized.split(currentSessionId).join("[session]");
@@ -247,7 +278,8 @@ function fmtAge(ms: number, now = nowMs()): string {
 	if (delta < 1_000) return "now";
 	if (delta < 60_000) return `${Math.floor(delta / 1_000)}s ago`;
 	if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
-	return `${Math.floor(delta / 3_600_000)}h ago`;
+	if (delta < 172_800_000) return `${Math.floor(delta / 3_600_000)}h ago`;
+	return `${Math.floor(delta / 86_400_000)}d ago`;
 }
 
 function fmtElapsed(startedAt: string, completedAt: string | null): string {
@@ -255,9 +287,11 @@ function fmtElapsed(startedAt: string, completedAt: string | null): string {
 	const end = completedAt === null ? nowMs() : Date.parse(completedAt);
 	if (!Number.isFinite(start) || !Number.isFinite(end)) return "—";
 	const seconds = Math.max(0, Math.floor((end - start) / 1_000));
-	const mins = Math.floor(seconds / 60);
+	const hours = Math.floor(seconds / 3_600);
+	const mins = Math.floor((seconds % 3_600) / 60);
 	const secs = seconds % 60;
-	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+	const clock = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+	return hours > 0 ? `${hours}:${clock}` : clock;
 }
 
 function aggregateRunStatus(attempts: TaskRow[]): Status {
@@ -628,6 +662,10 @@ function displayLines(text: string, currentSessionId?: string): string[] {
 	return sanitizeRunText(text, currentSessionId).split("\n");
 }
 
+function fileStamp(info: { size: number; mtimeMs: number }): string {
+	return `${info.size}:${info.mtimeMs}`;
+}
+
 /**
  * Read at most `maxBytes` from the start or end of a regular file; null when
  * unreadable. Symlinks are refused and a FIFO cannot block the panel.
@@ -636,7 +674,12 @@ async function readFileBytes(
 	path: string,
 	maxBytes: number,
 	from: "head" | "tail",
-): Promise<{ text: string; truncated: boolean } | null> {
+): Promise<{
+	text: string;
+	truncated: boolean;
+	stamp: string;
+	size: number;
+} | null> {
 	const handle = await open(
 		path,
 		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -655,12 +698,25 @@ async function readFileBytes(
 			.subarray(0, bytesRead)
 			.toString("utf8")
 			.replace(from === "tail" ? /^\uFFFD+/ : /\uFFFD+$/, "");
-		return { text, truncated: size > length };
+		return { text, truncated: size > length, stamp: fileStamp(info), size };
 	} catch {
 		return null;
 	} finally {
 		await handle.close().catch(() => undefined);
 	}
+}
+
+/** More than 5% NUL bytes or characters that did not decode as UTF-8. */
+function looksBinary(text: string): boolean {
+	let suspicious = 0;
+	for (const ch of text) if (ch === "\ufffd" || ch === "\u0000") suspicious += 1;
+	return suspicious > Math.max(8, text.length * 0.05);
+}
+
+function fmtBytes(bytes: number): string {
+	if (bytes < 1_024) return `${bytes} B`;
+	if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(1)} KB`;
+	return `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
 async function readTextFile(
@@ -672,6 +728,12 @@ async function readTextFile(
 	if (path === null) return null;
 	const read = await readFileBytes(path, maxBytes, from);
 	if (read === null) return null;
+	const file = {
+		truncated: read.truncated,
+		stamp: read.stamp,
+		size: read.size,
+	};
+	if (looksBinary(read.text)) return { ...file, lines: [], binary: true };
 	const lines = displayLines(read.text, currentSessionId).map((line) =>
 		line.trimEnd(),
 	);
@@ -679,7 +741,7 @@ async function readTextFile(
 	if (from === "tail" && read.truncated) lines.shift();
 	while (lines.length > 0 && lines[0] === "") lines.shift();
 	while (lines.length > 0 && lines.at(-1) === "") lines.pop();
-	return { lines, truncated: read.truncated };
+	return { ...file, lines, binary: false };
 }
 
 /** The task file of the latest attempt that kept one. */
@@ -707,11 +769,17 @@ async function readTaskLine(
 				.replace(/\s+/g, " ")
 				.trim(),
 		)
-		.find((candidate) => candidate.length > 0);
+		// Code fences and horizontal rules say nothing about the task.
+		.find(
+			(candidate) =>
+				candidate.length > 0 &&
+				!/^(?:`{3,}|~{3,})\S*$/.test(candidate) &&
+				!/^([-*_=])(?:\s*\1){2,}$/.test(candidate),
+		);
 	if (line === undefined) return null;
 	return line.length <= TASK_LINE_MAX_CHARS
 		? line
-		: `${line.slice(0, TASK_LINE_MAX_CHARS - 1)}…`;
+		: `${Array.from(line.slice(0, TASK_LINE_MAX_CHARS)).slice(0, TASK_LINE_MAX_CHARS - 1).join("")}…`;
 }
 
 /** A display-only run.json field. */
@@ -1257,7 +1325,9 @@ function splitModel(model: string): { name: string; thinking: string | null } {
 function fmtTokens(tokens: number): string {
 	if (tokens < 1_000) return `${tokens} tokens`;
 	if (tokens < 1_000_000) return `${(tokens / 1_000).toFixed(1)}k tokens`;
-	return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
+	if (tokens < 1_000_000_000)
+		return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
+	return `${(tokens / 1_000_000_000).toFixed(1)}B tokens`;
 }
 
 function fmtCost(cost: number): string {
@@ -1323,7 +1393,18 @@ async function readActivity(
 	currentSessionId?: string,
 ): Promise<RunDetail["activity"]> {
 	if (attemptDir === null) return null;
-	const parsed = await readJson(join(attemptDir, ATTEMPT_ACTIVITY_FILE));
+	const read = await readFileBytes(
+		join(attemptDir, ATTEMPT_ACTIVITY_FILE),
+		ACTIVITY_READ_BYTES,
+		"head",
+	);
+	if (read === null || read.truncated) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(read.text);
+	} catch {
+		return null;
+	}
 	if (typeof parsed !== "object" || parsed === null) return null;
 	const record = parsed as { toolCalls?: unknown; lastTool?: unknown };
 	const toolCalls = Math.max(0, Math.floor(finiteNumber(record.toolCalls) ?? 0));
@@ -1439,6 +1520,11 @@ export class SubagentPanel implements Component {
 		| { key: string; kind: TextViewKind; file: TextFile | null }
 		| undefined;
 	private textRequest = 0;
+	/** Wrapped lines of a loaded file at the last width it was shown at. */
+	private readonly wrapped = new WeakMap<
+		TextFile,
+		{ width: number; lines: string[] }
+	>();
 
 	constructor(
 		private readonly cwd: string,
@@ -1575,6 +1661,14 @@ export class SubagentPanel implements Component {
 		else if (isArrowKey(data, "down") || data === "j") this.moveRun(1);
 	}
 
+	private wrap(file: TextFile, width: number): string[] {
+		const cached = this.wrapped.get(file);
+		if (cached?.width === width) return cached.lines;
+		const lines = file.lines.flatMap((line) => wrapText(line, width));
+		this.wrapped.set(file, { width, lines });
+		return lines;
+	}
+
 	private selected(): RunRow | undefined {
 		return this.snapshot.runs[this.selectedRun];
 	}
@@ -1613,7 +1707,7 @@ export class SubagentPanel implements Component {
 		);
 	}
 
-	private async loadText(kind: TextViewKind): Promise<void> {
+	private async loadText(kind: TextViewKind, force = true): Promise<void> {
 		const run = this.selected();
 		if (run === undefined) return;
 		const latest = run.tasks.at(-1);
@@ -1624,6 +1718,19 @@ export class SubagentPanel implements Component {
 				: kind === "output"
 					? (latest?.outputFile ?? null)
 					: (latest?.stderrFile ?? null);
+		// Live refreshes skip a file that has not changed (re-wrapping a large
+		// file on every tick would make the view sluggish).
+		const shown = this.text;
+		if (
+			!force &&
+			path !== null &&
+			shown?.key === run.key &&
+			shown.kind === kind &&
+			shown.file !== null
+		) {
+			const info = await stat(path).catch(() => null);
+			if (info !== null && fileStamp(info) === shown.file.stamp) return;
+		}
 		const file = await readTextFile(
 			path,
 			FULL_VIEW_BYTES,
@@ -1684,7 +1791,7 @@ export class SubagentPanel implements Component {
 				this.view === "output" ||
 				this.view === "stderr")
 		)
-			void this.loadText(this.view);
+			void this.loadText(this.view, false);
 		this.tui.requestRender?.();
 	}
 
@@ -1811,7 +1918,7 @@ export class SubagentPanel implements Component {
 		return run.taskLine ?? oneLine(run.runId);
 	}
 
-	private counts(): string {
+	private counts(compact = false): string {
 		const runs = this.snapshot.runs;
 		const running = runs.filter((run) => isActive(run.status)).length;
 		const failed = runs.filter((run) => runHasFailure(run)).length;
@@ -1819,17 +1926,20 @@ export class SubagentPanel implements Component {
 			(run) => run.status === "completed" && !runHasFailure(run),
 		).length;
 		return [
-			running > 0 ? `${running} running` : "",
-			done > 0 ? `${done} done` : "",
-			failed > 0 ? `${failed} failed` : "",
+			running > 0 ? (compact ? `● ${running}` : `${running} running`) : "",
+			done > 0 ? (compact ? `✓ ${done}` : `${done} done`) : "",
+			failed > 0 ? (compact ? `✗ ${failed}` : `${failed} failed`) : "",
 		]
 			.filter(Boolean)
-			.join(" · ");
+			.join(compact ? " " : " · ");
 	}
 
 	private renderList(width: number, maxLines: number): string[] {
 		const loadingView = !this.loadedByScope.has(this.scope);
-		const status = loadingView ? "loading…" : this.counts();
+		let status = loadingView ? "loading…" : this.counts();
+		// Narrow terminals: icons instead of words, so every count stays visible.
+		if (visibleLength(status) + 14 > width && !loadingView)
+			status = this.counts(true);
 		let title = `${style(this.theme, "accent", "●")} ${bold(this.theme, "Subagents")}`;
 		// Narrow terminals keep the counts; the footer still names the scope.
 		const scopeTitle = ` ${style(this.theme, "muted", `· ${SCOPE_TITLES[this.scope]}`)}`;
@@ -1965,11 +2075,17 @@ export class SubagentPanel implements Component {
 			return { label: "now", text, color: "text" };
 		}
 		if (run.status === "completed") {
-			const first = detail?.output?.lines.find((line) => line.trim() !== "");
+			const output = detail?.output;
+			const first = output?.lines.find((line) => line.trim() !== "");
 			return {
 				label: "result",
-				text: detail === undefined ? "…" : (first?.trim() ?? "no output"),
-				color: "text",
+				text:
+					detail === undefined
+						? "…"
+						: output?.binary
+							? `binary output (${fmtBytes(output.size)})`
+							: (first?.trim() ?? "no output"),
+				color: output?.binary ? "muted" : "text",
 			};
 		}
 		const reason = failureText(run.tasks.at(-1)?.failureKind ?? null, run.status);
@@ -1991,8 +2107,8 @@ export class SubagentPanel implements Component {
 			model?.name ?? "",
 			run.thinking ?? model?.thinking ?? "",
 			run.speed ?? "",
-			usage?.tokens == null ? "" : fmtTokens(usage.tokens),
-			usage?.cost == null ? "" : fmtCost(usage.cost),
+			usage?.tokens ? fmtTokens(usage.tokens) : "",
+			usage?.cost ? fmtCost(usage.cost) : "",
 		]
 			.filter((part) => part.length > 0)
 			.join(" · ");
@@ -2001,6 +2117,10 @@ export class SubagentPanel implements Component {
 	private renderPreview(run: RunRow, width: number): string[] {
 		const label = (name: string) => style(this.theme, "dim", pad(name, 7));
 		const summary = this.summary(run, this.detailFor(run));
+		if (summary.text.length > SUMMARY_MAX_CHARS)
+			summary.text = Array.from(summary.text.slice(0, SUMMARY_MAX_CHARS + 1))
+				.slice(0, SUMMARY_MAX_CHARS)
+				.join("");
 		const lines = [
 			clip(
 				`  ${label(summary.label)}${style(this.theme, summary.color, summary.text)}`,
@@ -2022,11 +2142,12 @@ export class SubagentPanel implements Component {
 		footer: string,
 		width: number,
 		maxLines: number,
+		styleLine: (line: string) => string = (line) => line,
 	): string[] {
 		const height = Math.max(1, maxLines - 4);
 		const maxScroll = Math.max(0, body.length - height);
 		this.scroll = Math.min(this.scroll, maxScroll);
-		const shown = body.slice(this.scroll, this.scroll + height);
+		const shown = body.slice(this.scroll, this.scroll + height).map(styleLine);
 		const position =
 			body.length > height
 				? ` · ↑↓ space scroll · ${this.scroll + 1}-${this.scroll + shown.length}/${body.length}`
@@ -2045,8 +2166,13 @@ export class SubagentPanel implements Component {
 			resolve(run.sourceCwd) === resolve(this.cwd)
 				? ""
 				: homeRelative(run.sourceCwd);
+		// A long agent name gives way first: the view name and state stay visible.
+		const name = clip(
+			this.agentName(run),
+			Math.max(4, width - 2 - visibleLength(suffix)),
+		);
 		return splitLine(
-			`${style(this.theme, "dim", "‹")} ${bold(this.theme, this.agentName(run))}${suffix}`,
+			`${style(this.theme, "dim", "‹")} ${bold(this.theme, name)}${suffix}`,
 			style(this.theme, "dim", where),
 			width,
 		);
@@ -2083,7 +2209,7 @@ export class SubagentPanel implements Component {
 		};
 		/** The first `limit` wrapped lines; true when some were left out. */
 		const excerpt = (file: TextFile, limit: number, key: string): boolean => {
-			const wrapped = file.lines.flatMap((line) => wrapText(line, textWidth));
+			const wrapped = this.wrap(file, textWidth);
 			for (const line of wrapped.slice(0, limit))
 				body.push(line === "" ? "" : `  ${style(this.theme, "text", line)}`);
 			const cut = wrapped.length > limit || file.truncated;
@@ -2097,6 +2223,7 @@ export class SubagentPanel implements Component {
 		section("Task");
 		let taskCut = false;
 		if (detail === undefined) note("loading…");
+		else if (detail.task?.binary) note("binary, not shown");
 		else if (detail.task === null || detail.task.lines.length === 0)
 			note("not recorded");
 		else taskCut = excerpt(detail.task, DETAIL_TASK_LINES, "t");
@@ -2122,6 +2249,8 @@ export class SubagentPanel implements Component {
 		} else if (run.status === "completed") {
 			section("Result");
 			if (detail === undefined) note("loading…");
+			else if (detail.output?.binary)
+				note(`binary output (${fmtBytes(detail.output.size)}), not shown`);
 			else if (detail.output === null || detail.output.lines.length === 0)
 				note("no output");
 			else excerpt(detail.output, DETAIL_RESULT_LINES, "o");
@@ -2131,9 +2260,14 @@ export class SubagentPanel implements Component {
 				failureText(run.tasks.at(-1)?.failureKind ?? null, run.status),
 				"error",
 			);
-			for (const line of detail?.stderr?.lines.slice(-DETAIL_STDERR_LINES) ??
-				[])
-				text(line, "muted");
+			// The end of stderr matters most; one huge line must not fill the view.
+			const stderr = detail?.stderr;
+			const wrapped =
+				stderr && !stderr.binary ? this.wrap(stderr, textWidth) : [];
+			if (wrapped.length > DETAIL_STDERR_ROWS)
+				note("… earlier lines · l to read all");
+			for (const line of wrapped.slice(-DETAIL_STDERR_ROWS))
+				body.push(`  ${style(this.theme, "muted", line)}`);
 			if (detail?.activity?.lastTool)
 				note(`last tool: ${detail.activity.lastTool}`);
 		}
@@ -2251,14 +2385,17 @@ export class SubagentPanel implements Component {
 				: undefined;
 		const file = loaded?.file;
 		let body: string[];
-		if (loaded === undefined)
-			body = [style(this.theme, "dim", "loading…")];
+		let styleLine = (line: string) => style(this.theme, "dim", line);
+		if (loaded === undefined) body = ["loading…"];
+		else if (file?.binary)
+			body = [`Binary ${TEXT_VIEW_TITLES[kind]} (${fmtBytes(file.size)}), not shown.`];
 		else if (file === null || file === undefined || file.lines.length === 0)
-			body = [style(this.theme, "dim", `No ${TEXT_VIEW_TITLES[kind]} recorded.`)];
-		else
-			body = file.lines.flatMap((line) =>
-				wrapText(line, width).map((part) => style(this.theme, "text", part)),
-			);
+			body = [`No ${TEXT_VIEW_TITLES[kind]} recorded.`];
+		else {
+			// Only the shown lines are styled; the wrap is cached per width.
+			body = this.wrap(file, width);
+			styleLine = (line) => style(this.theme, "text", line);
+		}
 		const cut =
 			file?.truncated === true
 				? kind === "stderr"
@@ -2275,6 +2412,7 @@ export class SubagentPanel implements Component {
 			"esc back",
 			width,
 			maxLines,
+			styleLine,
 		);
 	}
 }
