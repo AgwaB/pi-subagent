@@ -126,7 +126,7 @@ Retention: run artifacts under `.pi/agent/runs/` are kept until you prune them. 
 
 ### Panel
 
-Inspect runs, attempts, artifacts, and log tails in a live TUI. The panel defaults to the current Pi session, can switch to current cwd or all indexed runs, and includes status filters plus a scrollable detail pane. It shows active and recent terminal runs by default, with in-panel `m` to show more, and counts stale/malformed run pointers without exposing raw session ids.
+See what each subagent is doing in a live TUI. The list shows one line per run (state, agent, the task's first line, time) and previews the selected run in two lines: what it is doing now, or its result or error, and its model, effort and speed. `Enter` opens the run's detail (task, now/result/error, model, tokens and cost); there `o` shows the full output, `l` stderr, `t` the whole task and `i` the run ids and paths, and `Esc` goes back. `Tab` switches between this conversation, this workspace and all runs. Active and recent finished runs are shown, with `m` to show more; raw session ids never are.
 
 Open the run monitor:
 
@@ -136,7 +136,7 @@ Open the run monitor:
 
 ![/subagent panel](./assets/subagent-panel.png)
 
-While this session has running (or just-finished) subagents, a one-line summary sits below the editor. With the editor empty, press `↓` to select it and `Enter` to open `/subagent panel` on the first shown run; `Esc` returns to the editor. Other extensions' below-editor lines that share the selection (agent-workflow's runs) sit under it: `↓`/`↑` move between the lines. `/subagent widget off` hides it (and `on` brings it back); the choice is remembered across sessions.
+While this session has running (or just-finished) subagents, a one-line summary sits below the editor. With the editor empty, press `↓` to select it and `Enter` to open `/subagent panel`: the run's detail when one run is shown, otherwise the list with the first shown run selected; `Esc` returns to the editor. Other extensions' below-editor lines that share the selection (agent-workflow's runs) sit under it: `↓`/`↑` move between the lines. `/subagent widget off` hides it (and `on` brings it back); the choice is remembered across sessions.
 
 ## Code API
 

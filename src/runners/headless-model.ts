@@ -34,6 +34,7 @@ import type {
 } from "../core/constants.ts";
 import { abortFailureKind, sandboxAllowedDomains } from "../core/constants.ts";
 import { SandboxUnavailableError, withSandboxedArgv } from "../sandbox/srt.ts";
+import { AttemptActivityRecorder } from "./activity.ts";
 import {
 	flushToolCallTelemetry,
 	ToolCallTelemetryCollector,
@@ -715,15 +716,17 @@ async function runProcess(
 	abortSignal?: AbortSignal,
 	env?: NodeJS.ProcessEnv,
 	onProcessStart?: (process: ProcessMetadata) => void | Promise<void>,
+	activity?: AttemptActivityRecorder,
 ): Promise<ProcessResult> {
 	const stderrPath = store.pathFor("stderr");
 	await writeFile(stderrPath, "");
 
 	const toolCallTelemetry =
 		captureToolCalls === true ? new ToolCallTelemetryCollector() : undefined;
-	const parser = new PiJsonStreamParser((event) =>
-		toolCallTelemetry?.processEvent(event),
-	);
+	const parser = new PiJsonStreamParser((event) => {
+		toolCallTelemetry?.processEvent(event);
+		activity?.processEvent(event);
+	});
 	const stderrStream = createWriteStream(stderrPath, { flags: "w" });
 	let stderrText = "";
 	let stderrContextLengthExceeded = false;
@@ -732,6 +735,7 @@ async function runProcess(
 		stderrStream.end();
 		await once(stderrStream, "finish");
 		const parsed = parser.finish();
+		await activity?.flush();
 		return {
 			outcome,
 			stderrRef: store.refFor("stderr", await fileBytes(stderrPath)),
@@ -1112,6 +1116,7 @@ export async function runHeadlessModel(
 		runsDir: options.runsDir,
 	});
 	const argv = buildPiArgv(options);
+	const activity = new AttemptActivityRecorder(store.attemptDir, cwd);
 	const budget = normalizeToolResultBudget(options.toolResultBudget);
 	const budgetStatePath =
 		budget.budget === undefined
@@ -1185,6 +1190,7 @@ export async function runHeadlessModel(
 									return env;
 								})(),
 								options.onProcessStart,
+								activity,
 							),
 					)
 				: await runProcess(
@@ -1196,6 +1202,7 @@ export async function runHeadlessModel(
 						options.signal,
 						{ ...explicitEnv, ...(attemptEnv ?? {}) },
 						options.onProcessStart,
+						activity,
 					);
 		} catch (error) {
 			if (!(error instanceof SandboxUnavailableError)) throw error;

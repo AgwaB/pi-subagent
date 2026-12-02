@@ -294,6 +294,9 @@ export async function startAsyncSubagentRun(
 		correlationId: input.correlationId,
 		parentSessionId: input.parentSessionId,
 		agent: input.agent,
+		model: input.model,
+		thinking: input.thinking,
+		speed: input.speed,
 		activeAttemptId: attemptId,
 		attempts: [],
 	});

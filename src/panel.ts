@@ -1,12 +1,28 @@
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import type { Component } from "@earendil-works/pi-tui";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ResultEnvelope, RunEvent } from "./artifacts/index.ts";
 import type { Status } from "./core/constants.ts";
 import { mapWithConcurrency } from "./core/concurrency.ts";
 import { fingerprintFiles } from "./core/file-fingerprint.ts";
-import { clip, stripAnsi, visibleLength } from "./core/text-width.ts";
+import {
+	charWidth,
+	clip,
+	stripAnsi,
+	visibleLength,
+} from "./core/text-width.ts";
+import { DURABLE_WORKER_TASK_FILE } from "./durable-worker-payload.ts";
 import {
 	listRecentRunLocators,
 	listRunLocators,
@@ -19,11 +35,27 @@ import {
 	summarizeChildEvents,
 	type RunChildSummary,
 } from "./orchestrate/status.ts";
+import { ATTEMPT_ACTIVITY_FILE } from "./runners/activity.ts";
 
 const DEFAULT_RUNS_DIR = ".pi/agent/runs";
 const LIVE_REFRESH_MS = 1_500;
-const LOG_TAIL_LINES = 5;
+const EVENT_TAIL_LINES = 5;
 const STALE_RUN_AFTER_MS = 30_000;
+/** Bytes read from task.md for a list row's one-line summary. */
+const TASK_LINE_READ_BYTES = 4_096;
+const TASK_LINE_MAX_CHARS = 300;
+/** Bytes read for the detail view; `t`/`o`/`l` read up to FULL_VIEW_BYTES. */
+const TASK_READ_BYTES = 64 * 1024;
+const OUTPUT_PREVIEW_BYTES = 256 * 1024;
+const STDERR_TAIL_BYTES = 64 * 1024;
+const FULL_VIEW_BYTES = 2 * 1024 * 1024;
+const DETAIL_TASK_LINES = 6;
+const DETAIL_RESULT_LINES = 8;
+/** The detail shows the last rows of stderr (one line can be huge). */
+const DETAIL_STDERR_ROWS = 6;
+/** A summary line keeps at most this many characters before clipping. */
+const SUMMARY_MAX_CHARS = 400;
+const ACTIVITY_READ_BYTES = 16 * 1024;
 const PANEL_MIN_LINES = 12;
 const PANEL_MAX_LINES = 30;
 const PANEL_RESERVED_TUI_LINES = 8;
@@ -35,8 +67,26 @@ const BACKGROUND_BACKOFF_FACTOR = 2;
 const CACHE_REVALIDATE_MS = 30_000;
 
 type ScopeFilter = "session" | "cwd" | "all";
-type StatusFilter = "all" | "running" | "completed" | "failed";
-type FocusGroup = "scope" | "status" | "detail";
+/** list → enter → detail; detail → i/t/o/l → info or a full text view. */
+type PanelView = "list" | "detail" | "info" | TextViewKind;
+type TextViewKind = "task" | "output" | "stderr";
+
+const SCOPE_ORDER: ScopeFilter[] = ["session", "cwd", "all"];
+const SCOPE_TITLES: Record<ScopeFilter, string> = {
+	session: "this conversation",
+	cwd: "this workspace",
+	all: "all workspaces",
+};
+const SCOPE_TABS: Record<ScopeFilter, string> = {
+	session: "conversation",
+	cwd: "workspace",
+	all: "all",
+};
+
+interface TaskUsage {
+	tokens: number | null;
+	cost: number | null;
+}
 
 interface TaskRow {
 	attemptId: string;
@@ -48,10 +98,15 @@ interface TaskRow {
 	durationMs: number | null;
 	resultPath: string;
 	logPath: string | null;
-	logTail: string[];
+	/** Attempt directory (holds task.md and activity.json), when its result path is safe. */
+	attemptDir: string | null;
+	/** Output and stderr files, when their recorded paths are safe. */
+	outputFile: string | null;
+	stderrFile: string | null;
 	workspace: string;
 	worktreePath: string | null;
 	modelLabel: string;
+	usage: TaskUsage | null;
 }
 
 interface RunRow {
@@ -67,19 +122,42 @@ interface RunRow {
 	startedAt: string;
 	completedAt: string | null;
 	dependency: string | null;
-	eventTail: string[];
+	/** First line of the task, for the list row. */
+	taskLine: string | null;
+	/** Requested model, thinking level and speed tier recorded in run.json. */
+	model: string | null;
+	thinking: string | null;
+	speed: string | null;
 	childSummary?: RunChildSummary;
 	tasks: TaskRow[];
+}
+
+/** What the detail view shows for the selected run, read on demand. */
+interface RunDetail {
+	task: TextFile | null;
+	taskFile: string | null;
+	activity: { toolCalls: number; lastTool: string | null } | null;
+	output: TextFile | null;
+	stderr: TextFile | null;
+	events: string[];
+}
+
+interface TextFile {
+	lines: string[];
+	/** The file was larger than the bytes read. */
+	truncated: boolean;
+	/** Size and mtime when read; an unchanged file is not read again. */
+	stamp: string;
+	/** File size in bytes. */
+	size: number;
+	/** Not text (NUL bytes or mostly undecodable); `lines` is empty. */
+	binary: boolean;
 }
 
 interface PanelSnapshot {
 	runs: RunRow[];
 	totalRuns: number;
 	hiddenRuns: number;
-	loadedAt: Date;
-	staleLocators: number;
-	invalidLocators: number;
-	skippedLocators: number;
 }
 
 interface PanelTheme {
@@ -97,7 +175,6 @@ interface PanelTui {
 interface LoadOptions {
 	cwd: string;
 	scope: ScopeFilter;
-	statusFilter: StatusFilter;
 	currentSessionId?: string;
 	showMorePages: number;
 	/** Per-panel caches for indexed (global) runs; omitted = always re-read. */
@@ -150,13 +227,41 @@ function pad(text: string, width: number): string {
 		: text + " ".repeat(width - visible);
 }
 
+/** OSC (titles, hyperlinks) and DCS/APC/PM/SOS strings, with their payload. */
+const ESCAPE_STRING_PATTERN =
+	/\u001b[\]P_^X][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g;
+/** Two-character and nF escapes left after CSI removal (ESC 7, ESC (B, …). */
+const SHORT_ESCAPE_PATTERN = /\u001b[ -/]*[0-~]/g;
+
+/** Keep what a terminal shows for a line rewritten with \r (progress bars). */
+function lastCarriageSegment(line: string): string {
+	if (!line.includes("\r")) return line;
+	const segments = line.split("\r").filter((segment) => segment.length > 0);
+	return segments.at(-1) ?? "";
+}
+
 function sanitizeRunText(text: string, currentSessionId?: string): string {
-	let sanitized = stripAnsi(text)
-		.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
-		.replace(/\r/g, "");
+	let sanitized = stripAnsi(text.replace(ESCAPE_STRING_PATTERN, ""))
+		.replace(SHORT_ESCAPE_PATTERN, "")
+		.replace(/[\u2028\u2029]/g, "\n")
+		.split("\n")
+		.map(lastCarriageSegment)
+		.join("\n")
+		// C0/C1 controls, BOM, and bidi controls that could reorder what is shown.
+		.replace(
+			/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\ufeff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+			"",
+		)
+		// The host measures a tab as three columns but the terminal draws up to 8.
+		.replace(/\t/g, "  ");
 	if (currentSessionId && currentSessionId.length > 0)
 		sanitized = sanitized.split(currentSessionId).join("[session]");
 	return sanitized;
+}
+
+/** One terminal line of untrusted text. */
+function oneLine(text: string, currentSessionId?: string): string {
+	return sanitizeRunText(text, currentSessionId).replace(/\n/g, " ");
 }
 
 function nowMs(): number {
@@ -173,7 +278,8 @@ function fmtAge(ms: number, now = nowMs()): string {
 	if (delta < 1_000) return "now";
 	if (delta < 60_000) return `${Math.floor(delta / 1_000)}s ago`;
 	if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
-	return `${Math.floor(delta / 3_600_000)}h ago`;
+	if (delta < 172_800_000) return `${Math.floor(delta / 3_600_000)}h ago`;
+	return `${Math.floor(delta / 86_400_000)}d ago`;
 }
 
 function fmtElapsed(startedAt: string, completedAt: string | null): string {
@@ -181,17 +287,11 @@ function fmtElapsed(startedAt: string, completedAt: string | null): string {
 	const end = completedAt === null ? nowMs() : Date.parse(completedAt);
 	if (!Number.isFinite(start) || !Number.isFinite(end)) return "—";
 	const seconds = Math.max(0, Math.floor((end - start) / 1_000));
-	const mins = Math.floor(seconds / 60);
+	const hours = Math.floor(seconds / 3_600);
+	const mins = Math.floor((seconds % 3_600) / 60);
 	const secs = seconds % 60;
-	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
-
-function statusPriority(status: Status): number {
-	if (status === "running") return 0;
-	if (status === "pending") return 1;
-	if (status === "failed") return 2;
-	if (status === "cancelled") return 3;
-	return 4;
+	const clock = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+	return hours > 0 ? `${hours}:${clock}` : clock;
 }
 
 function aggregateRunStatus(attempts: TaskRow[]): Status {
@@ -236,10 +336,20 @@ function isTabKey(data: string): boolean {
 	return data === "\t" || data === "tab" || data === "\u001b[9u";
 }
 
+/**
+ * Pi keeps PageUp/PageDown for its own scrolling (a custom component never
+ * receives them), so Space/b and Ctrl+D/Ctrl+U page too.
+ */
 function isPageKey(data: string, direction: "up" | "down"): boolean {
 	if (direction === "up")
-		return data === "pageup" || data === "pgup" || data === "\u001b[5~";
-	return data === "pagedown" || data === "pgdown" || data === "\u001b[6~";
+		return ["b", "\u0015", "pageup", "pgup", "\u001b[5~"].includes(data);
+	return [" ", "\u0004", "pagedown", "pgdown", "\u001b[6~"].includes(data);
+}
+
+function isEdgeKey(data: string, edge: "top" | "bottom"): boolean {
+	if (edge === "top")
+		return ["g", "home", "\u001b[1~", "\u001b[H", "\u001bOH"].includes(data);
+	return ["G", "end", "\u001b[4~", "\u001b[F", "\u001bOF"].includes(data);
 }
 
 export function isArrowKey(
@@ -265,13 +375,6 @@ export function isArrowKey(
 	);
 }
 
-function statusColor(status: Status): string {
-	if (status === "completed") return "success";
-	if (status === "running" || status === "pending") return "warning";
-	if (status === "failed" || status === "cancelled") return "error";
-	return "accent";
-}
-
 function statusLabel(status: Status): string {
 	if (status === "completed") return "done";
 	return status;
@@ -289,22 +392,11 @@ function runHasFailure(run: Pick<RunRow, "status" | "childSummary">): boolean {
 	);
 }
 
-function runStatusLabel(run: Pick<RunRow, "status" | "childSummary">): string {
-	const base = statusLabel(run.status);
-	return childFailureCount(run.childSummary) > 0 ? `${base}+child` : base;
-}
-
 function runStatusDetail(run: Pick<RunRow, "status" | "childSummary">): string {
 	const failures = childFailureCount(run.childSummary);
 	return failures > 0
 		? `${statusLabel(run.status)} (child failures: ${failures})`
 		: statusLabel(run.status);
-}
-
-function runStatusColor(run: Pick<RunRow, "status" | "childSummary">): string {
-	return childFailureCount(run.childSummary) > 0
-		? "error"
-		: statusColor(run.status);
 }
 
 function isActive(status: Status): boolean {
@@ -379,6 +471,9 @@ interface RegistryTaskRecord {
 interface RegistryRunRecord {
 	runId: string;
 	agent?: string;
+	model?: string;
+	thinking?: string;
+	speed?: string;
 	mode?: string;
 	status: Status;
 	backend?: string;
@@ -417,35 +512,32 @@ function parseRunEvents(text: string): RunEvent[] {
 		.filter((event): event is RunEvent => event !== null);
 }
 
-async function readTextTail(
-	path: string,
-	currentSessionId?: string,
-): Promise<string[]> {
-	const text = await readFile(path, "utf8").catch(() => "");
-	return text
-		.split(/\r?\n/)
-		.map((line) => sanitizeRunText(line, currentSessionId))
-		.filter(Boolean)
-		.slice(-LOG_TAIL_LINES);
+/** A recorded artifact path resolved inside `cwd`, or null when it could escape it. */
+function safeArtifactFile(
+	cwd: string,
+	path: string | undefined,
+): string | null {
+	if (path === undefined || isAbsolute(path) || path.split("/").includes(".."))
+		return null;
+	const absolute = resolve(cwd, path.split("/").join(sep));
+	return isInsideOrEqual(resolve(cwd), absolute) ? absolute : null;
 }
 
-async function readLogTail(
+function resultFiles(
 	cwd: string,
 	result: ResultEnvelope,
-	loadTails: boolean,
-	currentSessionId?: string,
-): Promise<{ path: string | null; tail: string[] }> {
-	const artifact =
+): Pick<TaskRow, "logPath" | "outputFile" | "stderrFile"> {
+	const output =
 		result.artifacts.find((candidate) => candidate.type === "output") ??
-		result.artifacts.find((candidate) => candidate.type === "stdout") ??
-		result.artifacts.find((candidate) => candidate.type === "stderr");
-	if (artifact === undefined) return { path: null, tail: [] };
-	if (isAbsolute(artifact.path) || artifact.path.split("/").includes(".."))
-		return { path: artifact.path, tail: [] };
-	const path = resolve(cwd, artifact.path.split("/").join(sep));
-	if (!isInsideOrEqual(cwd, path)) return { path: artifact.path, tail: [] };
-	const tail = loadTails ? await readTextTail(path, currentSessionId) : [];
-	return { path: artifact.path, tail };
+		result.artifacts.find((candidate) => candidate.type === "stdout");
+	const stderr = result.artifacts.find(
+		(candidate) => candidate.type === "stderr",
+	);
+	return {
+		logPath: (output ?? stderr)?.path ?? null,
+		outputFile: safeArtifactFile(cwd, output?.path),
+		stderrFile: safeArtifactFile(cwd, stderr?.path),
+	};
 }
 
 function modelLabel(result: ResultEnvelope): string {
@@ -454,17 +546,30 @@ function modelLabel(result: ResultEnvelope): string {
 		: "";
 }
 
+function finiteNumber(value: unknown): number | null {
+	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function resultUsage(result: ResultEnvelope): TaskUsage | null {
+	const usage = (result.metadata as { usage?: unknown } | undefined)?.usage;
+	if (typeof usage !== "object" || usage === null) return null;
+	const record = usage as { totalTokens?: unknown; cost?: unknown };
+	const tokens = finiteNumber(record.totalTokens);
+	const cost =
+		typeof record.cost === "object" && record.cost !== null
+			? finiteNumber((record.cost as { total?: unknown }).total)
+			: null;
+	return tokens === null && cost === null ? null : { tokens, cost };
+}
+
 async function readTask(
 	cwd: string,
 	resultPath: string,
 	mtimeMs: number,
-	loadTails: boolean,
-	currentSessionId?: string,
 	options: { staleOverride?: boolean } = {},
 ): Promise<TaskRow | null> {
 	const parsed = await readJson(resultPath);
 	if (!isResultEnvelope(parsed)) return null;
-	const log = await readLogTail(cwd, parsed, loadTails, currentSessionId);
 	const stale =
 		isActive(parsed.status) &&
 		(options.staleOverride ?? nowMs() - mtimeMs > STALE_RUN_AFTER_MS);
@@ -477,33 +582,13 @@ async function readTask(
 		completedAt: stale ? new Date(mtimeMs).toISOString() : parsed.completedAt,
 		durationMs: parsed.durationMs,
 		resultPath: safeRelative(cwd, resultPath),
-		logPath: log.path,
-		logTail: log.tail,
+		...resultFiles(cwd, parsed),
+		attemptDir: dirname(resultPath),
 		workspace: parsed.workspace.cwd,
 		worktreePath: parsed.workspace.worktreePath,
 		modelLabel: modelLabel(parsed),
+		usage: resultUsage(parsed),
 	};
-}
-
-async function readTailFromRegistryPath(
-	task: RegistryTaskRecord,
-	loadTails: boolean,
-	currentSessionId?: string,
-): Promise<{ path: string | null; tail: string[] }> {
-	const artifactCwd = task.artifactCwd;
-	const path = task.outputPath ?? task.stdoutPath ?? task.stderrPath;
-	if (
-		artifactCwd === undefined ||
-		path === undefined ||
-		isAbsolute(path) ||
-		path.split("/").includes("..")
-	)
-		return { path: path ?? null, tail: [] };
-	const absolute = resolve(artifactCwd, path.split("/").join(sep));
-	if (!isInsideOrEqual(resolve(artifactCwd), absolute))
-		return { path, tail: [] };
-	const tail = loadTails ? await readTextTail(absolute, currentSessionId) : [];
-	return { path, tail };
 }
 
 function registryTaskStale(task: RegistryTaskRecord): boolean {
@@ -517,27 +602,13 @@ function registryTaskStale(task: RegistryTaskRecord): boolean {
 
 /** The result.json a registry attempt points at, when it is safely inside its artifact cwd. */
 function registryResultPath(task: RegistryTaskRecord): string | undefined {
-	if (
-		task.artifactCwd === undefined ||
-		task.resultPath === undefined ||
-		isAbsolute(task.resultPath) ||
-		task.resultPath.split("/").includes("..")
-	)
-		return undefined;
-	const absolute = resolve(
-		task.artifactCwd,
-		task.resultPath.split("/").join(sep),
-	);
-	return isInsideOrEqual(resolve(task.artifactCwd), absolute)
-		? absolute
-		: undefined;
+	if (task.artifactCwd === undefined) return undefined;
+	return safeArtifactFile(task.artifactCwd, task.resultPath) ?? undefined;
 }
 
 async function readTaskFromRegistry(
 	cwd: string,
 	task: RegistryTaskRecord,
-	loadTails: boolean,
-	currentSessionId?: string,
 ): Promise<TaskRow> {
 	const registryStale = registryTaskStale(task);
 	const absolute = registryResultPath(task);
@@ -548,15 +619,17 @@ async function readTaskFromRegistry(
 				task.artifactCwd,
 				absolute,
 				statInfo.mtimeMs,
-				loadTails,
-				currentSessionId,
 				isActive(task.status) ? { staleOverride: registryStale } : undefined,
 			);
 			if (parsed !== null) return parsed;
 		}
 	}
-	const log = await readTailFromRegistryPath(task, loadTails, currentSessionId);
 	const stale = registryStale;
+	const outputPath = task.outputPath ?? task.stdoutPath;
+	const fileIn = (path: string | undefined): string | null =>
+		task.artifactCwd === undefined
+			? null
+			: safeArtifactFile(task.artifactCwd, path);
 	return {
 		attemptId: task.attemptId ?? task.taskId ?? "unknown",
 		status: stale ? "failed" : task.status,
@@ -573,12 +646,145 @@ async function readTaskFromRegistry(
 				: null),
 		durationMs: null,
 		resultPath: task.resultPath ?? "—",
-		logPath: log.path,
-		logTail: log.tail,
+		logPath: outputPath ?? task.stderrPath ?? null,
+		attemptDir: absolute === undefined ? null : dirname(absolute),
+		outputFile: fileIn(outputPath),
+		stderrFile: fileIn(task.stderrPath),
 		workspace: task.workspace?.cwd ?? cwd,
 		worktreePath: task.workspace?.worktreePath ?? null,
 		modelLabel: "",
+		usage: null,
 	};
+}
+
+/** Text a panel line may show: no ANSI, control characters, tabs or session id. */
+function displayLines(text: string, currentSessionId?: string): string[] {
+	return sanitizeRunText(text, currentSessionId).split("\n");
+}
+
+function fileStamp(info: { size: number; mtimeMs: number }): string {
+	return `${info.size}:${info.mtimeMs}`;
+}
+
+/**
+ * Read at most `maxBytes` from the start or end of a regular file; null when
+ * unreadable. Symlinks are refused and a FIFO cannot block the panel.
+ */
+async function readFileBytes(
+	path: string,
+	maxBytes: number,
+	from: "head" | "tail",
+): Promise<{
+	text: string;
+	truncated: boolean;
+	stamp: string;
+	size: number;
+} | null> {
+	const handle = await open(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	).catch(() => null);
+	if (handle === null) return null;
+	try {
+		const info = await handle.stat();
+		if (!info.isFile()) return null;
+		const { size } = info;
+		const length = Math.min(size, maxBytes);
+		const position = from === "tail" ? size - length : 0;
+		const buffer = Buffer.alloc(length);
+		const { bytesRead } = await handle.read(buffer, 0, length, position);
+		// A cut multi-byte character decodes to U+FFFD at the cut edge.
+		const text = buffer
+			.subarray(0, bytesRead)
+			.toString("utf8")
+			.replace(from === "tail" ? /^\uFFFD+/ : /\uFFFD+$/, "");
+		return { text, truncated: size > length, stamp: fileStamp(info), size };
+	} catch {
+		return null;
+	} finally {
+		await handle.close().catch(() => undefined);
+	}
+}
+
+/** More than 5% NUL bytes or characters that did not decode as UTF-8. */
+function looksBinary(text: string): boolean {
+	let suspicious = 0;
+	for (const ch of text) if (ch === "\ufffd" || ch === "\u0000") suspicious += 1;
+	return suspicious > Math.max(8, text.length * 0.05);
+}
+
+function fmtBytes(bytes: number): string {
+	if (bytes < 1_024) return `${bytes} B`;
+	if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(1)} KB`;
+	return `${(bytes / 1_048_576).toFixed(1)} MB`;
+}
+
+async function readTextFile(
+	path: string | null,
+	maxBytes: number,
+	from: "head" | "tail",
+	currentSessionId?: string,
+): Promise<TextFile | null> {
+	if (path === null) return null;
+	const read = await readFileBytes(path, maxBytes, from);
+	if (read === null) return null;
+	const file = {
+		truncated: read.truncated,
+		stamp: read.stamp,
+		size: read.size,
+	};
+	if (looksBinary(read.text)) return { ...file, lines: [], binary: true };
+	const lines = displayLines(read.text, currentSessionId).map((line) =>
+		line.trimEnd(),
+	);
+	// A tail read starts mid-line; drop the partial first line.
+	if (from === "tail" && read.truncated) lines.shift();
+	while (lines.length > 0 && lines[0] === "") lines.shift();
+	while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+	return { ...file, lines, binary: false };
+}
+
+/** The task file of the latest attempt that kept one. */
+async function findTaskFile(tasks: readonly TaskRow[]): Promise<string | null> {
+	for (const task of [...tasks].reverse()) {
+		if (task.attemptDir === null) continue;
+		const path = join(task.attemptDir, DURABLE_WORKER_TASK_FILE);
+		if ((await stat(path).catch(() => null))?.isFile()) return path;
+	}
+	return null;
+}
+
+async function readTaskLine(
+	tasks: readonly TaskRow[],
+	currentSessionId?: string,
+): Promise<string | null> {
+	const path = await findTaskFile(tasks);
+	if (path === null) return null;
+	const read = await readFileBytes(path, TASK_LINE_READ_BYTES, "head");
+	if (read === null) return null;
+	const line = displayLines(read.text, currentSessionId)
+		.map((candidate) =>
+			candidate
+				.replace(/^\s*#+\s*/, "")
+				.replace(/\s+/g, " ")
+				.trim(),
+		)
+		// Code fences and horizontal rules say nothing about the task.
+		.find(
+			(candidate) =>
+				candidate.length > 0 &&
+				!/^(?:`{3,}|~{3,})\S*$/.test(candidate) &&
+				!/^([-*_=])(?:\s*\1){2,}$/.test(candidate),
+		);
+	if (line === undefined) return null;
+	return line.length <= TASK_LINE_MAX_CHARS
+		? line
+		: `${Array.from(line.slice(0, TASK_LINE_MAX_CHARS)).slice(0, TASK_LINE_MAX_CHARS - 1).join("")}…`;
+}
+
+/** A display-only run.json field. */
+function optionalString(value: unknown): string | null {
+	return typeof value === "string" && value.length > 0 ? oneLine(value) : null;
 }
 
 async function readRunFromRegistry(
@@ -586,26 +792,16 @@ async function readRunFromRegistry(
 	runsDir: string,
 	runDir: string,
 	registry: RegistryRunRecord,
-	loadTails: boolean,
 	currentSessionId?: string,
 ): Promise<RunRow | null> {
 	const eventsText = await readFile(join(runDir, "events.jsonl"), "utf8").catch(
 		() => "",
 	);
-	const eventTail = loadTails
-		? eventsText
-				.split(/\r?\n/)
-				.map((line) => sanitizeRunText(line, currentSessionId))
-				.filter(Boolean)
-				.slice(-LOG_TAIL_LINES)
-		: [];
 	const childSummary = summarizeChildEvents(parseRunEvents(eventsText));
 	const records = registry.attempts ?? registry.tasks ?? [];
 	const recordedActive = records.some((record) => isActive(record.status));
 	const tasks = await Promise.all(
-		records.map((task) =>
-			readTaskFromRegistry(cwd, task, loadTails, currentSessionId),
-		),
+		records.map((task) => readTaskFromRegistry(cwd, task)),
 	);
 	tasks.sort((a, b) =>
 		a.attemptId.localeCompare(b.attemptId, undefined, { numeric: true }),
@@ -623,10 +819,7 @@ async function readRunFromRegistry(
 	return {
 		key: runKey(cwd, runsDir, registry.runId),
 		runId: registry.runId,
-		agent:
-			typeof registry.agent === "string" && registry.agent.length > 0
-				? registry.agent
-				: null,
+		agent: optionalString(registry.agent),
 		sourceCwd: cwd,
 		runsDir,
 		status: settled ? aggregateRunStatus(tasks) : registryStatus,
@@ -648,7 +841,10 @@ async function readRunFromRegistry(
 						.at(-1) ?? null)
 				: registry.completedAt,
 		dependency: registry.dependency ?? null,
-		eventTail,
+		taskLine: await readTaskLine(tasks, currentSessionId),
+		model: optionalString(registry.model),
+		thinking: optionalString(registry.thinking),
+		speed: optionalString(registry.speed),
 		...(childSummary === undefined ? {} : { childSummary }),
 		tasks,
 	};
@@ -657,20 +853,13 @@ async function readRunFromRegistry(
 async function loadRunsFromCwd(
 	cwd: string,
 	options: Pick<LoadOptions, "currentSessionId"> & { sessionOnly?: string },
-): Promise<{
-	runs: RunRow[];
-	stale: number;
-	invalid: number;
-	skipped: number;
-}> {
+): Promise<RunRow[]> {
 	const runsDir = resolve(cwd, DEFAULT_RUNS_DIR);
-	if (!isInsideOrEqual(cwd, runsDir))
-		return { runs: [], stale: 0, invalid: 0, skipped: 0 };
+	if (!isInsideOrEqual(cwd, runsDir)) return [];
 	const runEntries = await readdir(runsDir, { withFileTypes: true }).catch(
 		() => [],
 	);
 	const runs: RunRow[] = [];
-	let invalid = 0;
 
 	for (const runEntry of runEntries) {
 		// Hidden entries such as the `.locks` directory are not runs.
@@ -688,11 +877,9 @@ async function loadRunsFromCwd(
 				DEFAULT_RUNS_DIR,
 				runDir,
 				registry,
-				true,
 				options.currentSessionId,
 			).catch(() => null);
 			if (row !== null) runs.push(row);
-			else invalid += 1;
 			continue;
 		}
 
@@ -716,11 +903,6 @@ async function loadRunsFromCwd(
 			join(runDir, "events.jsonl"),
 			"utf8",
 		).catch(() => "");
-		const eventTail = eventsText
-			.split(/\r?\n/)
-			.map((line) => sanitizeRunText(line, options.currentSessionId))
-			.filter(Boolean)
-			.slice(-LOG_TAIL_LINES);
 		const childSummary = summarizeChildEvents(parseRunEvents(eventsText));
 		const tasks: TaskRow[] = [];
 		let updatedMs = 0;
@@ -728,13 +910,7 @@ async function loadRunsFromCwd(
 			const resultStat = await stat(resultPath).catch(() => null);
 			if (resultStat === null) continue;
 			updatedMs = Math.max(updatedMs, resultStat.mtimeMs);
-			const task = await readTask(
-				cwd,
-				resultPath,
-				resultStat.mtimeMs,
-				true,
-				options.currentSessionId,
-			);
+			const task = await readTask(cwd, resultPath, resultStat.mtimeMs);
 			if (task !== null) tasks.push(task);
 		}
 		if (tasks.length === 0) continue;
@@ -761,17 +937,20 @@ async function loadRunsFromCwd(
 						.at(-1) ?? null)
 				: null,
 			dependency: null,
-			eventTail,
+			taskLine: await readTaskLine(tasks, options.currentSessionId),
+			model: null,
+			thinking: null,
+			speed: null,
 			...(childSummary === undefined ? {} : { childSummary }),
 			tasks,
 		});
 	}
-	return { runs, stale: 0, invalid, skipped: 0 };
+	return runs;
 }
 
 /**
- * Files a registry-backed row is built from when tails are not loaded:
- * run.json, events.jsonl, and every attempt's result.json.
+ * Files a registry-backed row is built from: run.json, events.jsonl, and
+ * every attempt's result.json (task.md never changes once written).
  */
 async function runFilesFingerprint(
 	runDir: string,
@@ -868,7 +1047,6 @@ async function loadRunFromLocator(
 			runsDir,
 			runDir,
 			registry,
-			false,
 			options.currentSessionId,
 		);
 		if (options.cache !== undefined) {
@@ -894,15 +1072,6 @@ async function loadRunFromLocator(
 	} catch {
 		return { row: null, stale: false, invalid: true, pruned: false };
 	}
-}
-
-function statusMatches(run: RunRow, filter: StatusFilter): boolean {
-	if (filter === "all") return true;
-	if (filter === "running")
-		return run.status === "running" || run.status === "pending";
-	if (filter === "completed")
-		return run.status === "completed" && !runHasFailure(run);
-	return runHasFailure(run);
 }
 
 function recentTerminalLimit(
@@ -931,19 +1100,12 @@ function takeRecentRuns(runs: RunRow[], limit: number): RunRow[] {
 	return runs.filter((run) => visibleKeys.has(run.key));
 }
 
+/** Every active run plus the most recent finished ones. */
 function limitRunsForPanel(
 	runs: RunRow[],
-	options: Pick<LoadOptions, "scope" | "statusFilter" | "showMorePages">,
+	options: Pick<LoadOptions, "scope" | "showMorePages">,
 ): { runs: RunRow[]; hiddenRuns: number } {
-	if (options.statusFilter === "running") return { runs, hiddenRuns: 0 };
 	const limit = recentTerminalLimit(options.scope, options.showMorePages);
-	if (options.statusFilter !== "all") {
-		const limited = takeRecentRuns(runs, limit);
-		return {
-			runs: limited,
-			hiddenRuns: Math.max(0, runs.length - limited.length),
-		};
-	}
 	const active = runs.filter((run) => isActive(run.status));
 	const terminal = runs.filter((run) => !isActive(run.status));
 	const limitedTerminal = takeRecentRuns(terminal, limit);
@@ -953,13 +1115,9 @@ function limitRunsForPanel(
 	};
 }
 
-/** Every run of one scope, before status filtering and paging. */
+/** Every run of one scope, before paging. */
 interface LoadedScope {
 	runs: RunRow[];
-	loadedAt: Date;
-	stale: number;
-	invalid: number;
-	skipped: number;
 }
 
 async function loadScope(
@@ -975,80 +1133,48 @@ async function loadScope(
 	const loaded = await loadRunsForScope({
 		...options,
 		scope: effectiveScope,
-		statusFilter: "all",
 		showMorePages: 0,
 	});
 	const unique = new Map<string, RunRow>();
-	for (const run of loaded.runs) unique.set(run.key, run);
-	const runs = [...unique.values()].sort(
-		(a, b) =>
-			statusPriority(a.status) - statusPriority(b.status) ||
-			b.updatedMs - a.updatedMs ||
-			a.key.localeCompare(b.key),
-	);
-	return {
-		runs,
-		loadedAt: new Date(nowMs()),
-		stale: loaded.stale,
-		invalid: loaded.invalid,
-		skipped: loaded.skipped,
-	};
+	for (const run of loaded) unique.set(run.key, run);
+	const runs = [...unique.values()].sort(compareListedRuns);
+	return { runs };
 }
 
-/** Apply the status filter and paging to an already loaded scope (no I/O). */
+/**
+ * Running runs first, newest start first (heartbeats must not reorder them),
+ * then finished runs, most recently updated first.
+ */
+function compareListedRuns(a: RunRow, b: RunRow): number {
+	const activeA = isActive(a.status);
+	const activeB = isActive(b.status);
+	if (activeA !== activeB) return activeA ? -1 : 1;
+	const timeA = activeA ? Date.parse(a.startedAt) || 0 : a.updatedMs;
+	const timeB = activeB ? Date.parse(b.startedAt) || 0 : b.updatedMs;
+	return timeB - timeA || a.key.localeCompare(b.key);
+}
+
+/** Apply paging to an already loaded scope (no I/O). */
 function projectSnapshot(
 	loaded: LoadedScope,
-	options: Pick<LoadOptions, "scope" | "statusFilter" | "showMorePages">,
+	options: Pick<LoadOptions, "scope" | "showMorePages">,
 ): PanelSnapshot {
-	const filtered = loaded.runs.filter((run) =>
-		statusMatches(run, options.statusFilter),
-	);
-	const limited = limitRunsForPanel(filtered, options);
+	const limited = limitRunsForPanel(loaded.runs, options);
 	return {
 		runs: limited.runs,
-		totalRuns: filtered.length,
+		totalRuns: loaded.runs.length,
 		hiddenRuns: limited.hiddenRuns,
-		loadedAt: loaded.loadedAt,
-		staleLocators: loaded.stale,
-		invalidLocators: loaded.invalid,
-		skippedLocators: loaded.skipped,
 	};
 }
 
-async function mergeLoadedRuns(
-	...groups: Array<{
-		runs: RunRow[];
-		stale: number;
-		invalid: number;
-		skipped: number;
-	}>
-): Promise<{
-	runs: RunRow[];
-	stale: number;
-	invalid: number;
-	skipped: number;
-}> {
-	return {
-		runs: groups.flatMap((group) => group.runs),
-		stale: groups.reduce((sum, group) => sum + group.stale, 0),
-		invalid: groups.reduce((sum, group) => sum + group.invalid, 0),
-		skipped: groups.reduce((sum, group) => sum + group.skipped, 0),
-	};
-}
-
-async function loadRunsForScope(options: LoadOptions): Promise<{
-	runs: RunRow[];
-	stale: number;
-	invalid: number;
-	skipped: number;
-}> {
+async function loadRunsForScope(options: LoadOptions): Promise<RunRow[]> {
 	if (options.scope === "cwd") {
 		// Indexed runs recorded for this workspace include runs kept under a
 		// custom runsDir (e.g. `.pi/agent/runs/<batch>/<task>/`), which the
 		// direct scan below cannot find.
 		const indexed = await loadRunsFromIndex(options);
 		const local = await loadRunsFromCwd(options.cwd, options);
-		return mergeLoadedRuns(indexed, local);
+		return [...indexed, ...local];
 	}
 	if (options.scope === "session") {
 		const indexed = await loadRunsFromIndex(options);
@@ -1057,11 +1183,11 @@ async function loadRunsForScope(options: LoadOptions): Promise<{
 			currentSessionId: options.currentSessionId,
 			sessionOnly: options.currentSessionId,
 		});
-		return mergeLoadedRuns(indexed, local);
+		return [...indexed, ...local];
 	}
 	const indexed = await loadRunsFromIndex(options);
 	const local = await loadRunsFromCwd(options.cwd, options);
-	return mergeLoadedRuns(indexed, local);
+	return [...indexed, ...local];
 }
 
 /** A workspace path and its symlink-resolved form; locators may record either. */
@@ -1071,12 +1197,7 @@ async function workspaceKeys(cwd: string): Promise<Set<string>> {
 	return new Set([resolved, real]);
 }
 
-async function loadRunsFromIndex(options: LoadOptions): Promise<{
-	runs: RunRow[];
-	stale: number;
-	invalid: number;
-	skipped: number;
-}> {
+async function loadRunsFromIndex(options: LoadOptions): Promise<RunRow[]> {
 	const listed = await listRunLocators({
 		...(options.cache === undefined ? {} : { cache: options.cache.locators }),
 		...(options.fresh === true ? { fresh: true } : {}),
@@ -1089,32 +1210,21 @@ async function loadRunsFromIndex(options: LoadOptions): Promise<{
 		if (cwdKeys !== undefined) return cwdKeys.has(locator.cwd);
 		return true;
 	});
-	const runs: RunRow[] = [];
-	let stale = 0;
-	let invalid = listed.invalidCount;
-	let pruned = listed.prunedCount;
 	// Each locator costs several small reads; loading them one by one made the
-	// `all` scope take seconds per refresh.
+	// `all` scope take seconds per refresh. Missing and unreadable runs are
+	// left out (old missing ones are pruned from the index while loading).
 	const results = await mapWithConcurrency(
 		locators,
 		INDEX_LOAD_CONCURRENCY,
 		(locator) => loadRunFromLocator(locator, options),
 	);
-	for (const loaded of results) {
-		if (loaded.row !== null) runs.push(loaded.row);
-		if (loaded.stale) stale += 1;
-		if (loaded.invalid) invalid += 1;
-		if (loaded.pruned) pruned += 1;
-	}
-	return {
-		runs,
-		stale,
-		invalid,
-		skipped: listed.skippedCount + pruned,
-	};
+	return results
+		.map((loaded) => loaded.row)
+		.filter((row): row is RunRow => row !== null);
 }
 
 function splitLine(left: string, right: string, width: number): string {
+	if (visibleLength(right) === 0) return clip(left, width);
 	const gap = width - visibleLength(left) - visibleLength(right);
 	if (gap <= 1) return clip(`${left} ${right}`, width);
 	return `${left}${" ".repeat(gap)}${right}`;
@@ -1152,20 +1262,230 @@ interface RefreshRequest {
 }
 
 function emptySnapshot(): PanelSnapshot {
-	return {
-		runs: [],
-		totalRuns: 0,
-		loadedAt: new Date(nowMs()),
-		hiddenRuns: 0,
-		staleLocators: 0,
-		invalidLocators: 0,
-		skippedLocators: 0,
-	};
+	return { runs: [], totalRuns: 0, hiddenRuns: 0 };
 }
+
+function plural(count: number, noun: string): string {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function failureText(kind: string | null, status: Status): string {
+	switch (kind) {
+		case "timeout":
+			return "timed out";
+		case "stale":
+			return "stopped responding";
+		case "abort":
+		case "cancelled":
+		case "user_cancelled":
+			return "cancelled";
+		case "model":
+		case "model_error":
+		case "provider_error":
+			return "model error";
+		case "spawn":
+			return "could not start";
+		case "exit":
+			return "exited with an error";
+		case "validation":
+			return "invalid request";
+		case "output_schema_error":
+			return "output did not match the schema";
+		case null:
+			return status === "cancelled" ? "cancelled" : "failed";
+		default:
+			return `${oneLine(kind).replace(/_/g, " ")} error`;
+	}
+}
+
+function runStatusWord(status: Status): string {
+	if (status === "pending") return "waiting";
+	return statusLabel(status);
+}
+
+function runIcon(run: RunRow): { icon: string; color: string } {
+	if (run.status === "running") return { icon: "●", color: "warning" };
+	if (run.status === "pending") return { icon: "○", color: "warning" };
+	if (run.status === "completed")
+		return childFailureCount(run.childSummary) > 0
+			? { icon: "!", color: "error" }
+			: { icon: "✓", color: "success" };
+	return { icon: "✗", color: "error" };
+}
+
+/** `provider/name:level` → name and the thinking level suffix, if any. */
+function splitModel(model: string): { name: string; thinking: string | null } {
+	const name = model.slice(model.lastIndexOf("/") + 1);
+	const colon = name.lastIndexOf(":");
+	return colon > 0
+		? { name: name.slice(0, colon), thinking: name.slice(colon + 1) || null }
+		: { name, thinking: null };
+}
+
+function fmtTokens(tokens: number): string {
+	if (tokens < 1_000) return `${tokens} tokens`;
+	if (tokens < 1_000_000) return `${(tokens / 1_000).toFixed(1)}k tokens`;
+	if (tokens < 1_000_000_000)
+		return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
+	return `${(tokens / 1_000_000_000).toFixed(1)}B tokens`;
+}
+
+function fmtCost(cost: number): string {
+	return cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`;
+}
+
+function homeRelative(path: string): string {
+	const home = homedir();
+	if (path === home) return "~";
+	return path.startsWith(`${home}${sep}`)
+		? `~${path.slice(home.length)}`
+		: path;
+}
+
+function pad2(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+function localTime(iso: string | null, withDate = true): string {
+	if (iso === null) return "—";
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return "—";
+	const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+	return withDate
+		? `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${time}`
+		: time;
+}
+
+/** Word-wrap plain text to a display width (wide characters count twice). */
+function wrapText(text: string, width: number): string[] {
+	const limit = Math.max(1, width);
+	const lines: string[] = [];
+	let line = "";
+	let lineWidth = 0;
+	/** Index in `line` just after its last space, a preferred break point. */
+	let breakAt = -1;
+	for (const ch of text) {
+		const chWidth = charWidth(ch.codePointAt(0) ?? 0);
+		if (lineWidth + chWidth > limit && line.length > 0) {
+			if (breakAt > 0 && ch !== " ") {
+				lines.push(line.slice(0, breakAt).trimEnd());
+				line = line.slice(breakAt);
+				lineWidth = visibleLength(line);
+			}
+			if (lineWidth + chWidth > limit) {
+				lines.push(line.trimEnd());
+				line = "";
+				lineWidth = 0;
+			}
+			breakAt = -1;
+			if (ch === " " && line.length === 0) continue;
+		}
+		line += ch;
+		lineWidth += chWidth;
+		if (ch === " ") breakAt = line.length;
+	}
+	lines.push(line.trimEnd());
+	return lines;
+}
+
+async function readActivity(
+	attemptDir: string | null,
+	currentSessionId?: string,
+): Promise<RunDetail["activity"]> {
+	if (attemptDir === null) return null;
+	const read = await readFileBytes(
+		join(attemptDir, ATTEMPT_ACTIVITY_FILE),
+		ACTIVITY_READ_BYTES,
+		"head",
+	);
+	if (read === null || read.truncated) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(read.text);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null) return null;
+	const record = parsed as { toolCalls?: unknown; lastTool?: unknown };
+	const toolCalls = Math.max(0, Math.floor(finiteNumber(record.toolCalls) ?? 0));
+	let lastTool: string | null = null;
+	if (typeof record.lastTool === "object" && record.lastTool !== null) {
+		const tool = record.lastTool as { name?: unknown; target?: unknown };
+		if (typeof tool.name === "string") {
+			const label = [tool.name, typeof tool.target === "string" ? tool.target : ""]
+				.join(" ")
+				.trim();
+			lastTool = displayLines(label, currentSessionId).join(" ");
+		}
+	}
+	return { toolCalls, lastTool };
+}
+
+async function readEventLines(
+	run: RunRow,
+	currentSessionId?: string,
+): Promise<string[]> {
+	const cwd = resolve(run.sourceCwd);
+	const runDir = resolve(cwd, run.runsDir, run.runId);
+	if (!isInsideOrEqual(cwd, runDir)) return [];
+	const read = await readFileBytes(
+		join(runDir, "events.jsonl"),
+		STDERR_TAIL_BYTES,
+		"tail",
+	);
+	if (read === null) return [];
+	return parseRunEvents(read.text)
+		.slice(-EVENT_TAIL_LINES)
+		.map((event) =>
+			displayLines(
+				[
+					localTime(event.timestamp, false),
+					event.type,
+					event.attemptId ?? "",
+					event.message ?? "",
+				]
+					.filter((part) => part.length > 0)
+					.join(" · "),
+				currentSessionId,
+			).join(" "),
+		);
+}
+
+async function loadRunDetail(
+	run: RunRow,
+	currentSessionId?: string,
+): Promise<RunDetail> {
+	const latest = run.tasks.at(-1);
+	const taskFile = await findTaskFile(run.tasks);
+	const [task, activity, output, stderr, events] = await Promise.all([
+		readTextFile(taskFile, TASK_READ_BYTES, "head", currentSessionId),
+		readActivity(latest?.attemptDir ?? null, currentSessionId),
+		readTextFile(
+			latest?.outputFile ?? null,
+			OUTPUT_PREVIEW_BYTES,
+			"head",
+			currentSessionId,
+		),
+		readTextFile(
+			latest?.stderrFile ?? null,
+			STDERR_TAIL_BYTES,
+			"tail",
+			currentSessionId,
+		),
+		readEventLines(run, currentSessionId),
+	]);
+	return { task, taskFile, activity, output, stderr, events };
+}
+
+const TEXT_VIEW_TITLES: Record<TextViewKind, string> = {
+	task: "task",
+	output: "output",
+	stderr: "stderr",
+};
 
 export class SubagentPanel implements Component {
 	private snapshot: PanelSnapshot = emptySnapshot();
-	/** Latest unfiltered load per scope; filter and paging are projected from it. */
+	/** Latest unpaged load per scope; paging is projected from it. */
 	private readonly loadedByScope = new Map<ScopeFilter, LoadedScope>();
 	/** A user-requested refresh that arrived while a load was in flight. */
 	private pendingRefresh: RefreshRequest | undefined;
@@ -1183,14 +1503,28 @@ export class SubagentPanel implements Component {
 	private selectedRun = 0;
 	private showMorePages = 0;
 	private scope: ScopeFilter;
-	private statusFilter: StatusFilter = "all";
-	private focus: FocusGroup = "scope";
-	private detailOffset = 0;
+	private view: PanelView = "list";
+	/** First shown body line of the detail, info and text views. */
+	private scroll = 0;
 	private timer: NodeJS.Timeout | undefined;
 	private disposed = false;
 	private loading = false;
-	/** Run to select (and show in the detail pane) once it first loads. */
+	/** Run to select once its scope first loads, and the view to open on it. */
 	private pendingSelectKey: string | undefined;
+	private pendingView: PanelView | undefined;
+	/** The selected run's detail; read on demand, never for the whole list. */
+	private detail: { key: string; stamp: string; value: RunDetail } | undefined;
+	private detailLoadingStamp: string | undefined;
+	/** The open text view's file; `undefined` file = still loading. */
+	private text:
+		| { key: string; kind: TextViewKind; file: TextFile | null }
+		| undefined;
+	private textRequest = 0;
+	/** Wrapped lines of a loaded file at the last width it was shown at. */
+	private readonly wrapped = new WeakMap<
+		TextFile,
+		{ width: number; lines: string[] }
+	>();
 
 	constructor(
 		private readonly cwd: string,
@@ -1199,11 +1533,12 @@ export class SubagentPanel implements Component {
 		private readonly done: () => void,
 		private readonly currentSessionId?: string,
 		initialRunKey?: string,
+		initialView: "list" | "detail" = "list",
 	) {
 		this.scope = currentSessionId === undefined ? "cwd" : "session";
 		if (initialRunKey !== undefined) {
 			this.pendingSelectKey = initialRunKey;
-			this.focus = "detail";
+			this.pendingView = initialView;
 		}
 		void this.refresh({ preserveSelection: false });
 		this.timer = setInterval(
@@ -1222,16 +1557,87 @@ export class SubagentPanel implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (data === "q" || isEscapeKey(data)) {
-			this.dispose();
-			this.done();
+		if (data === "q") {
+			this.close();
+			return;
+		}
+		if (isEscapeKey(data)) {
+			if (this.view === "list") this.close();
+			else this.back();
 			return;
 		}
 		if (data === "r") {
 			// Manual refresh re-reads everything, bypassing the file caches.
 			void this.refresh({ fresh: true });
+			this.ensureDetail(true);
+			if (this.view === "task" || this.view === "output" || this.view === "stderr")
+				void this.loadText(this.view);
 			return;
 		}
+		if (this.view === "list") {
+			this.handleListInput(data);
+			return;
+		}
+		if (isArrowKey(data, "left")) {
+			this.back();
+			return;
+		}
+		if (this.view === "detail") {
+			if (data === "i") {
+				this.openView("info");
+				return;
+			}
+			if (data === "t" || data === "o" || data === "l") {
+				const kind: TextViewKind =
+					data === "t" ? "task" : data === "o" ? "output" : "stderr";
+				this.openView(kind);
+				void this.loadText(kind);
+				return;
+			}
+		}
+		if (isArrowKey(data, "up") || data === "k") this.scrollBy(-1);
+		else if (isArrowKey(data, "down") || data === "j") this.scrollBy(1);
+		else if (isPageKey(data, "up")) this.scrollBy(-this.bodyHeight());
+		else if (isPageKey(data, "down")) this.scrollBy(this.bodyHeight());
+		else if (isEdgeKey(data, "top")) this.scrollBy(-Number.MAX_SAFE_INTEGER);
+		else if (isEdgeKey(data, "bottom")) this.scrollBy(Number.MAX_SAFE_INTEGER);
+	}
+
+	render(width: number): string[] {
+		const safeWidth = Math.max(1, width);
+		const maxLines = panelLineBudget();
+		const run = this.selected();
+		if (run === undefined) this.view = "list";
+		let lines: string[];
+		if (run === undefined || this.view === "list")
+			lines = this.renderList(safeWidth, maxLines);
+		else if (this.view === "detail")
+			lines = this.renderDetailView(run, safeWidth, maxLines);
+		else if (this.view === "info")
+			lines = this.renderInfoView(run, safeWidth, maxLines);
+		else lines = this.renderTextView(run, this.view, safeWidth, maxLines);
+		return lines.slice(0, maxLines).map((line) => clip(line, safeWidth));
+	}
+
+	private close(): void {
+		this.dispose();
+		this.done();
+	}
+
+	private back(): void {
+		this.view = this.view === "detail" ? "list" : "detail";
+		this.scroll = 0;
+		this.tui.requestRender?.();
+	}
+
+	private openView(view: PanelView): void {
+		this.view = view;
+		this.scroll = 0;
+		this.ensureDetail();
+		this.tui.requestRender?.();
+	}
+
+	private handleListInput(data: string): void {
 		if (data === "m") {
 			if (this.snapshot.hiddenRuns > 0) {
 				this.showMorePages += 1;
@@ -1239,139 +1645,153 @@ export class SubagentPanel implements Component {
 			}
 			return;
 		}
-		if (isTabKey(data) || data === "shift+tab" || data === "\u001b[Z") {
-			const groups: FocusGroup[] = ["scope", "status", "detail"];
-			const direction = data === "shift+tab" || data === "\u001b[Z" ? -1 : 1;
-			const current = groups.indexOf(this.focus);
-			this.focus =
-				groups[(current + direction + groups.length) % groups.length] ??
-				"scope";
-			this.tui.requestRender?.();
+		if (isTabKey(data)) {
+			this.cycleScope(1);
 			return;
 		}
-		if (isArrowKey(data, "right") || data === "l") {
-			this.cycleFocused(1);
+		if (data === "shift+tab" || data === "\u001b[Z") {
+			this.cycleScope(-1);
 			return;
 		}
-		if (isArrowKey(data, "left") || data === "h") {
-			this.cycleFocused(-1);
-			return;
-		}
-		if (isEnterKey(data)) return;
-		if (this.focus === "detail") {
-			if (isArrowKey(data, "up") || data === "k") this.scrollDetail(-1);
-			if (isArrowKey(data, "down") || data === "j") this.scrollDetail(1);
-			if (isPageKey(data, "up")) this.scrollDetail(-8);
-			if (isPageKey(data, "down")) this.scrollDetail(8);
+		if (isEnterKey(data)) {
+			if (this.selected() !== undefined) this.openView("detail");
 			return;
 		}
 		if (isArrowKey(data, "up") || data === "k") this.moveRun(-1);
-		if (isArrowKey(data, "down") || data === "j") this.moveRun(1);
+		else if (isArrowKey(data, "down") || data === "j") this.moveRun(1);
 	}
 
-	render(width: number): string[] {
-		const safeWidth = Math.max(1, width);
-		const maxLines = panelLineBudget();
-		const lines: string[] = [];
-		const active = this.snapshot.runs.filter((run) =>
-			isActive(run.status),
-		).length;
-		const failed = this.snapshot.runs.filter((run) =>
-			runHasFailure(run),
-		).length;
-		const title = `${style(this.theme, "accent", "●")} ${bold(this.theme, "Subagents")}`;
-		const stale = this.snapshot.staleLocators + this.snapshot.invalidLocators;
-		const staleText =
-			stale > 0 || this.snapshot.skippedLocators > 0
-				? ` · stale ${this.snapshot.staleLocators} · skipped ${this.snapshot.invalidLocators + this.snapshot.skippedLocators}`
-				: "";
-		const loadingView = !this.loadedByScope.has(this.scope);
-		const status = loadingView
-			? `loading ${this.scope} runs…`
-			: `live · ${active} active · ${failed} failed · ${this.snapshot.runs.length}/${this.snapshot.totalRuns} shown${staleText} · updated ${fmtAge(this.snapshot.loadedAt.getTime())}`;
-		lines.push(splitLine(title, style(this.theme, "muted", status), safeWidth));
-		lines.push(style(this.theme, "border", border(safeWidth)));
-		lines.push(this.renderControls(safeWidth));
-		lines.push(this.renderScopeHelp(safeWidth));
-		lines.push(style(this.theme, "border", border(safeWidth)));
+	private wrap(file: TextFile, width: number): string[] {
+		const cached = this.wrapped.get(file);
+		if (cached?.width === width) return cached.lines;
+		const lines = file.lines.flatMap((line) => wrapText(line, width));
+		this.wrapped.set(file, { width, lines });
+		return lines;
+	}
 
-		if (loadingView || this.snapshot.runs.length === 0) {
-			const bodyHeight = Math.max(1, maxLines - lines.length - 2);
-			const message = loadingView
-				? `Loading ${this.scope} runs…`
-				: this.emptyMessage();
-			lines.push(style(this.theme, "muted", clip(message, safeWidth)));
-			for (let index = 1; index < bodyHeight; index += 1) lines.push("");
-			lines.push(style(this.theme, "border", border(safeWidth)));
-			lines.push(style(this.theme, "dim", this.footerHelp(false)));
-			return lines.slice(0, maxLines).map((line) => clip(line, safeWidth));
-		}
+	private selected(): RunRow | undefined {
+		return this.snapshot.runs[this.selectedRun];
+	}
 
-		let leftWidth = Math.max(30, Math.min(64, Math.floor(safeWidth * 0.42)));
-		if (safeWidth - leftWidth - 3 < 30)
-			leftWidth = Math.max(18, safeWidth - 33);
-		const rightWidth = safeWidth - leftWidth - 3;
-		const selectedRun =
-			this.snapshot.runs[
-				Math.min(this.selectedRun, this.snapshot.runs.length - 1)
-			];
-		const selectedTask = selectedRun.tasks.at(-1);
-		const bodyHeight = Math.max(1, maxLines - lines.length - 2);
-		const runLines = this.renderRuns(leftWidth, bodyHeight);
-		const detailLines = this.renderDetailWindow(
-			this.renderDetail(selectedRun, selectedTask, rightWidth),
-			rightWidth,
-			bodyHeight,
+	private detailFor(run: RunRow): RunDetail | undefined {
+		return this.detail?.key === run.key ? this.detail.value : undefined;
+	}
+
+	/** Read the selected run's detail; active runs are re-read on every refresh. */
+	private ensureDetail(force = false): void {
+		const run = this.selected();
+		if (run === undefined) return;
+		const latest = run.tasks.at(-1);
+		const stamp = [
+			run.key,
+			run.updatedMs,
+			latest?.attemptId ?? "",
+			latest?.status ?? "",
+		].join("\u0000");
+		if (!force && !isActive(run.status) && this.detail?.stamp === stamp)
+			return;
+		if (!force && this.detailLoadingStamp === stamp) return;
+		this.detailLoadingStamp = stamp;
+		const clear = () => {
+			if (this.detailLoadingStamp === stamp)
+				this.detailLoadingStamp = undefined;
+		};
+		void loadRunDetail(run, this.currentSessionId).then(
+			(value) => {
+				clear();
+				if (this.disposed || this.selected()?.key !== run.key) return;
+				this.detail = { key: run.key, stamp, value };
+				this.tui.requestRender?.();
+			},
+			clear,
 		);
-		const bodyLines = bodyHeight;
-		for (let index = 0; index < bodyLines; index += 1) {
-			lines.push(
-				`${pad(runLines[index] ?? "", leftWidth)} ${style(this.theme, "border", "│")} ${pad(detailLines[index] ?? "", rightWidth)}`,
-			);
+	}
+
+	private async loadText(kind: TextViewKind, force = true): Promise<void> {
+		const run = this.selected();
+		if (run === undefined) return;
+		const latest = run.tasks.at(-1);
+		const request = ++this.textRequest;
+		const path =
+			kind === "task"
+				? await findTaskFile(run.tasks)
+				: kind === "output"
+					? (latest?.outputFile ?? null)
+					: (latest?.stderrFile ?? null);
+		// Live refreshes skip a file that has not changed (re-wrapping a large
+		// file on every tick would make the view sluggish).
+		const shown = this.text;
+		if (
+			!force &&
+			path !== null &&
+			shown?.key === run.key &&
+			shown.kind === kind &&
+			shown.file !== null
+		) {
+			const info = await stat(path).catch(() => null);
+			if (info !== null && fileStamp(info) === shown.file.stamp) return;
 		}
-		lines.push(style(this.theme, "border", border(safeWidth)));
-		lines.push(style(this.theme, "dim", this.footerHelp(true)));
-		return lines.slice(0, maxLines).map((line) => clip(line, safeWidth));
+		const file = await readTextFile(
+			path,
+			FULL_VIEW_BYTES,
+			kind === "stderr" ? "tail" : "head",
+			this.currentSessionId,
+		);
+		if (this.disposed || request !== this.textRequest) return;
+		this.text = { key: run.key, kind, file };
+		this.tui.requestRender?.();
 	}
 
 	private emptyMessage(): string {
 		if (this.scope === "session" && this.currentSessionId === undefined)
-			return `No current session id; showing current cwd ${DEFAULT_RUNS_DIR}`;
+			return "No conversation id here; no runs in this workspace either";
 		if (this.scope === "session")
-			return "No subagent runs found for this session";
-		if (this.scope === "all")
-			return "No indexed or current-workspace subagent runs found";
-		return `No subagent runs found under ${DEFAULT_RUNS_DIR}`;
+			return "No subagent runs in this conversation";
+		if (this.scope === "all") return "No subagent runs found";
+		return "No subagent runs in this workspace";
 	}
 
-	/** Re-project the loaded scope with the current filter/paging (no I/O). */
+	/** Re-project the loaded scope with the current paging (no I/O). */
 	private applySnapshot(preserveSelection: boolean): void {
 		const loaded = this.loadedByScope.get(this.scope);
 		if (loaded === undefined) return;
-		const shownKey = this.snapshot.runs[this.selectedRun]?.key;
+		const shownKey = this.selected()?.key;
 		const previousKey =
-			this.pendingSelectKey ??
-			(preserveSelection
-				? this.snapshot.runs[this.selectedRun]?.key
-				: undefined);
-		const snapshot = projectSnapshot(loaded, {
+			this.pendingSelectKey ?? (preserveSelection ? shownKey : undefined);
+		this.snapshot = projectSnapshot(loaded, {
 			scope: this.scope,
-			statusFilter: this.statusFilter,
 			showMorePages: this.showMorePages,
 		});
-		this.snapshot = snapshot;
 		const nextIndex =
 			previousKey === undefined
 				? -1
-				: snapshot.runs.findIndex((run) => run.key === previousKey);
-		if (nextIndex >= 0) this.pendingSelectKey = undefined;
+				: this.snapshot.runs.findIndex((run) => run.key === previousKey);
+		if (this.pendingSelectKey !== undefined) {
+			if (nextIndex >= 0 && this.pendingView !== undefined)
+				this.view = this.pendingView;
+			this.pendingSelectKey = undefined;
+			this.pendingView = undefined;
+		}
 		this.selectedRun =
 			nextIndex >= 0
 				? nextIndex
-				: Math.min(this.selectedRun, Math.max(0, snapshot.runs.length - 1));
-		// Rows reorder as runs update; keep the detail scroll while the same
-		// run stays selected.
-		if (snapshot.runs[this.selectedRun]?.key !== shownKey) this.detailOffset = 0;
+				: Math.min(this.selectedRun, Math.max(0, this.snapshot.runs.length - 1));
+		const selectedKey = this.selected()?.key;
+		if (selectedKey !== shownKey) {
+			this.scroll = 0;
+			// The open run left the list; do not show another run's detail.
+			if (shownKey !== undefined && this.view !== "list") this.view = "list";
+		}
+		this.ensureDetail();
+		const run = this.selected();
+		if (
+			run !== undefined &&
+			isActive(run.status) &&
+			(this.view === "task" ||
+				this.view === "output" ||
+				this.view === "stderr")
+		)
+			void this.loadText(this.view, false);
 		this.tui.requestRender?.();
 	}
 
@@ -1453,28 +1873,15 @@ export class SubagentPanel implements Component {
 		}
 	}
 
-	private cycleFocused(delta: number): void {
-		if (this.focus === "detail") {
-			this.scrollDetail(delta > 0 ? 1 : -1);
-			return;
-		}
-		this.detailOffset = 0;
+	private cycleScope(delta: number): void {
+		this.view = "list";
+		this.scroll = 0;
 		this.selectedRun = 0;
 		this.showMorePages = 0;
-		if (this.focus === "status") {
-			const filters: StatusFilter[] = ["all", "running", "completed", "failed"];
-			const current = filters.indexOf(this.statusFilter);
-			this.statusFilter =
-				filters[(current + delta + filters.length) % filters.length] ?? "all";
-			// Filtering needs no disk reads; the live timer keeps the data fresh.
-			this.applySnapshot(false);
-			this.tui.requestRender?.();
-			return;
-		}
-		const scopes: ScopeFilter[] = ["session", "cwd", "all"];
-		const current = scopes.indexOf(this.scope);
+		const current = SCOPE_ORDER.indexOf(this.scope);
 		this.scope =
-			scopes[(current + delta + scopes.length) % scopes.length] ?? "cwd";
+			SCOPE_ORDER[(current + delta + SCOPE_ORDER.length) % SCOPE_ORDER.length] ??
+			"cwd";
 		// Never keep showing the previous scope's rows while the new one loads;
 		// show this scope's last load (if any) at once and refresh it.
 		this.snapshot = emptySnapshot();
@@ -1483,253 +1890,530 @@ export class SubagentPanel implements Component {
 		void this.refresh({ preserveSelection: false });
 	}
 
-	private footerHelp(withDetailKeys: boolean): string {
-		const detail = withDetailKeys ? " · PgUp/PgDn detail" : "";
-		const more = this.snapshot.hiddenRuns > 0 ? " · m show more" : "";
-		return `tab focus scope/status/detail · ←→ change · ↑↓/j/k select/scroll${detail} · r refresh${more} · q/esc close`;
-	}
-
 	private moveRun(delta: number): void {
 		const runCount = this.snapshot.runs.length;
 		if (runCount === 0) return;
 		const current = Math.max(0, Math.min(runCount - 1, this.selectedRun));
-		const next = (current + delta + runCount) % runCount;
-		if (next !== this.selectedRun) this.detailOffset = 0;
-		this.selectedRun = next;
+		this.selectedRun = (current + delta + runCount) % runCount;
+		this.ensureDetail();
 		this.tui.requestRender?.();
 	}
 
-	private scrollDetail(delta: number): void {
-		this.detailOffset = Math.max(0, this.detailOffset + delta);
+	/** Body lines of the detail, info and text views (header, footer and borders excluded). */
+	private bodyHeight(): number {
+		return Math.max(1, panelLineBudget() - 4);
+	}
+
+	private scrollBy(delta: number): void {
+		// render() clamps the offset to the content.
+		this.scroll = Math.max(0, this.scroll + delta);
 		this.tui.requestRender?.();
 	}
 
-	private renderControls(width: number): string {
-		const focused = (group: FocusGroup, text: string): string =>
-			this.focus === group
-				? style(this.theme, "accent", text)
-				: style(this.theme, "dim", text);
-		const scopeTabs = this.renderTabSet(
-			[
-				["session", "session"],
-				["cwd", "cwd"],
-				["all", "all"],
-			],
-			this.scope,
-		);
-		const statusTabs = this.renderTabSet(
-			[
-				["all", "all"],
-				["running", "running"],
-				["completed", "completed"],
-				["failed", "failed"],
-			],
-			this.statusFilter,
-		);
-		return clip(
-			`${focused("scope", "scope:")} ${scopeTabs}   ${focused("status", "status:")} ${statusTabs}   ${focused("detail", "detail:")} scroll`,
-			width,
-		);
+	private agentName(run: RunRow): string {
+		return run.agent ?? "subagent";
 	}
 
-	private renderTabSet<T extends string>(
-		tabs: Array<[T, string]>,
-		current: T,
-	): string {
-		return tabs
-			.map(([value, label]) =>
-				value === current
-					? style(this.theme, "accent", `[${label}]`)
-					: style(this.theme, "dim", label),
-			)
-			.join(" ");
+	private runLabel(run: RunRow): string {
+		return run.taskLine ?? oneLine(run.runId);
 	}
 
-	private renderScopeHelp(width: number): string {
-		return clip(
-			style(
-				this.theme,
-				"dim",
-				"session: this conversation · cwd: this workspace · all: global index + cwd legacy",
-			),
-			width,
-		);
+	private counts(compact = false): string {
+		const runs = this.snapshot.runs;
+		const running = runs.filter((run) => isActive(run.status)).length;
+		const failed = runs.filter((run) => runHasFailure(run)).length;
+		const done = runs.filter(
+			(run) => run.status === "completed" && !runHasFailure(run),
+		).length;
+		return [
+			running > 0 ? (compact ? `● ${running}` : `${running} running`) : "",
+			done > 0 ? (compact ? `✓ ${done}` : `${done} done`) : "",
+			failed > 0 ? (compact ? `✗ ${failed}` : `${failed} failed`) : "",
+		]
+			.filter(Boolean)
+			.join(compact ? " " : " · ");
 	}
 
-	private renderRuns(width: number, maxVisible: number): string[] {
-		const maxStart = Math.max(0, this.snapshot.runs.length - maxVisible);
-		const windowStart = Math.min(
-			maxStart,
-			Math.max(0, this.selectedRun - maxVisible + 1),
-		);
-		const showCwd = this.scope !== "cwd" && width >= 46;
-		return this.snapshot.runs
-			.slice(windowStart, windowStart + maxVisible)
-			.map((run, index) => {
-				const runIndex = windowStart + index;
-				const marker =
-					runIndex === this.selectedRun
-						? style(this.theme, "accent", "▸")
-						: " ";
-				const status = runStatusLabel(run);
-				const age = fmtAge(run.updatedMs);
-				const cwdLabel = showCwd
-					? ` · ${basename(run.sourceCwd) || run.sourceCwd}`
-					: "";
-				const fullMeta = `${age}${cwdLabel}`;
-				const statusWidth = Math.max(4, Math.min(13, status.length));
-				const fullIdWidth = visibleLength(run.runId);
-				let metaWidth = visibleLength(fullMeta);
-				let idWidth = width - statusWidth - metaWidth - 4;
-				if (showCwd && idWidth < fullIdWidth) {
-					metaWidth = Math.max(
-						visibleLength(age),
-						width - statusWidth - fullIdWidth - 4,
-					);
-					idWidth = width - statusWidth - metaWidth - 4;
-				}
-				idWidth = Math.max(6, idWidth);
-				const meta = clip(fullMeta, metaWidth);
-				const line = `${marker} ${pad(clip(run.runId, idWidth), idWidth)} ${style(this.theme, runStatusColor(run), pad(status, statusWidth))} ${style(this.theme, "muted", meta)}`;
-				return clip(line, width);
-			});
-	}
-
-	private renderDetailWindow(
-		detailLines: string[],
-		width: number,
-		height: number,
-	): string[] {
-		if (detailLines.length <= height) {
-			this.detailOffset = 0;
-			return detailLines;
-		}
-		const hintHeight = 1;
-		const contentHeight = Math.max(1, height - hintHeight);
-		const maxOffset = Math.max(0, detailLines.length - contentHeight);
-		this.detailOffset = Math.min(this.detailOffset, maxOffset);
-		const end = Math.min(detailLines.length, this.detailOffset + contentHeight);
-		const hint = style(
-			this.theme,
-			this.focus === "detail" ? "accent" : "dim",
-			`detail ${this.detailOffset + 1}-${end}/${detailLines.length} · ${this.focus === "detail" ? "↑↓/Pg scroll" : "tab to detail"}`,
-		);
-		return [...detailLines.slice(this.detailOffset, end), clip(hint, width)];
-	}
-
-	private renderDetail(
-		run: RunRow,
-		task: TaskRow | undefined,
-		width: number,
-	): string[] {
-		const lines: string[] = [];
-		const labelWidth = Math.max(8, Math.min(12, Math.floor(width * 0.18)));
-		const divider = (): void => {
-			lines.push(style(this.theme, "border", "─".repeat(Math.max(1, width))));
-		};
-		const section = (title: string): void => {
-			if (lines.length > 0) divider();
-			lines.push(style(this.theme, "accent", title));
-		};
-		const field = (
-			name: string,
-			value: string | null | undefined,
-			color = "muted",
-		): void => {
-			const rendered =
-				value && value.length > 0
-					? sanitizeRunText(value, this.currentSessionId)
-					: "—";
-			const label = style(
-				this.theme,
-				"dim",
-				pad(clip(name, labelWidth), labelWidth),
-			);
+	private renderList(width: number, maxLines: number): string[] {
+		const loadingView = !this.loadedByScope.has(this.scope);
+		let status = loadingView ? "loading…" : this.counts();
+		// Narrow terminals: icons instead of words, so every count stays visible.
+		if (visibleLength(status) + 14 > width && !loadingView)
+			status = this.counts(true);
+		let title = `${style(this.theme, "accent", "●")} ${bold(this.theme, "Subagents")}`;
+		// Narrow terminals keep the counts; the footer still names the scope.
+		const scopeTitle = ` ${style(this.theme, "muted", `· ${SCOPE_TITLES[this.scope]}`)}`;
+		if (visibleLength(title + scopeTitle) + visibleLength(status) + 2 <= width)
+			title += scopeTitle;
+		const lines = [
+			splitLine(title, style(this.theme, "muted", status), width),
+			style(this.theme, "border", border(width)),
+		];
+		const runs = this.snapshot.runs;
+		if (loadingView || runs.length === 0) {
 			lines.push(
-				`${label} ${style(this.theme, color, clip(rendered, Math.max(1, width - labelWidth - 1)))}`,
-			);
-		};
-
-		section("RUN");
-		field("Run ID", run.runId, "text");
-		field("Status", runStatusDetail(run), runStatusColor(run));
-		field("Elapsed", fmtElapsed(run.startedAt, run.completedAt));
-		field("Updated", fmtAge(run.updatedMs));
-
-		if (run.childSummary !== undefined) {
-			const latest = run.childSummary.latestFailure;
-			field(
-				"Children",
-				latest === null
-					? `total ${run.childSummary.total} · running ${run.childSummary.running} · failed ${run.childSummary.failed}`
-					: `total ${run.childSummary.total} · failed ${run.childSummary.failed} · latest ${latest.childRunId}${latest.taskId ? `/${latest.taskId}` : ""}${latest.failureKind ? ` · ${latest.failureKind}` : ""}`,
-				childFailureCount(run.childSummary) > 0 ? "error" : "muted",
-			);
-			if (run.childSummary.activeChildRunIds.length > 0) {
-				field(
-					"Active children",
-					clip(run.childSummary.activeChildRunIds.join(", "), width - 16),
+				style(
+					this.theme,
 					"muted",
-				);
-			}
-		}
-
-		section("ATTEMPT");
-		field(
-			"All",
-			run.tasks
-				.map(
-					(candidate) =>
-						`${candidate.attemptId}:${statusLabel(candidate.status)}`,
-				)
-				.join(" · "),
-		);
-		if (task === undefined) {
-			field("Selected", "no attempts recorded", "muted");
+					loadingView
+						? `Loading ${SCOPE_TITLES[this.scope]}…`
+						: this.emptyMessage(),
+				),
+			);
+			lines.push(style(this.theme, "border", border(width)));
+			lines.push(this.listFooter(false));
 			return lines;
 		}
-		field(
-			"Selected",
-			`${run.tasks.indexOf(task) + 1}/${run.tasks.length} · ${task.attemptId} · ${statusLabel(task.status)} · ${fmtElapsed(task.startedAt, task.completedAt)}${task.modelLabel ? ` · ${task.modelLabel}` : ""}`,
-			statusColor(task.status),
-		);
-		field("Started", task.startedAt);
-		field("Completed", task.completedAt ?? "running");
-		if (task.failureKind !== null) field("Failure", task.failureKind, "error");
 
-		section(`LOG TAIL (${task.attemptId})`);
-		field("Source", task.logPath ?? task.resultPath);
-		const tail =
-			task.logTail.length > 0
-				? task.logTail
-				: ["No log output loaded for this scope yet."];
-		for (const logLine of tail)
+		const selected = runs[Math.min(this.selectedRun, runs.length - 1)];
+		const preview = this.renderPreview(selected, width);
+		// header + border, border + preview, border + footer.
+		const maxRows = Math.max(1, maxLines - 5 - preview.length);
+		const maxStart = Math.max(0, runs.length - maxRows);
+		const windowStart = Math.min(
+			maxStart,
+			Math.max(0, this.selectedRun - maxRows + 1),
+		);
+		const visible = runs.slice(windowStart, windowStart + maxRows);
+		const agentWidth = Math.max(
+			5,
+			Math.min(
+				14,
+				Math.floor(width / 5),
+				Math.max(...visible.map((run) => visibleLength(this.agentName(run)))),
+			),
+		);
+		visible.forEach((run, index) => {
 			lines.push(
-				`${style(this.theme, "dim", "›")} ${clip(sanitizeRunText(logLine, this.currentSessionId), Math.max(1, width - 2))}`,
+				this.renderRow(
+					run,
+					windowStart + index === this.selectedRun,
+					width,
+					agentWidth,
+				),
 			);
-
-		field("Result", task.resultPath);
-		field("Log", task.logPath ?? "—");
-
-		section("WORKSPACE");
-		field("Registry", safeRelative(this.cwd, run.sourceCwd));
-		field("RunsDir", run.runsDir);
-		field("Attempt", safeRelative(this.cwd, task.workspace));
-		field(
-			"Worktree",
-			task.worktreePath === null
-				? "—"
-				: safeRelative(this.cwd, task.worktreePath),
-		);
-
-		if (run.eventTail.length > 0) {
-			section("EVENTS");
-			for (const eventLine of run.eventTail)
-				lines.push(
-					`${style(this.theme, "dim", "›")} ${clip(sanitizeRunText(eventLine, this.currentSessionId), Math.max(1, width - 2))}`,
-				);
-		}
+		});
+		lines.push(style(this.theme, "border", border(width)));
+		lines.push(...preview);
+		lines.push(style(this.theme, "border", border(width)));
+		lines.push(this.listFooter(this.snapshot.hiddenRuns > 0));
 		return lines;
+	}
+
+	private listFooter(more: boolean): string {
+		const dim = (text: string) => style(this.theme, "dim", text);
+		const tabs = SCOPE_ORDER.map((scope) =>
+			scope === this.scope
+				? style(this.theme, "accent", SCOPE_TABS[scope])
+				: dim(SCOPE_TABS[scope]),
+		).join(dim(" / "));
+		const keys =
+			this.snapshot.runs.length > 0 ? "↑↓ select · enter open · " : "";
+		return `${dim(`${keys}tab `)}${tabs}${dim(`${more ? " · m more" : ""} · q close`)}`;
+	}
+
+	private rowMeta(run: RunRow, width: number): string {
+		const elapsed = fmtElapsed(run.startedAt, run.completedAt);
+		const age = fmtAge(run.updatedMs);
+		let meta: string;
+		if (run.status === "pending") meta = "waiting";
+		else if (run.status === "running") meta = elapsed;
+		else if (run.status === "completed")
+			meta = width >= 72 ? `${elapsed} · ${age}` : age;
+		else
+			meta = `${failureText(run.tasks.at(-1)?.failureKind ?? null, run.status)} · ${age}`;
+		if (
+			this.scope !== "cwd" &&
+			width >= 80 &&
+			resolve(run.sourceCwd) !== resolve(this.cwd)
+		)
+			meta += ` · ${basename(run.sourceCwd) || run.sourceCwd}`;
+		return meta;
+	}
+
+	private renderRow(
+		run: RunRow,
+		selected: boolean,
+		width: number,
+		agentWidth: number,
+	): string {
+		const marker = selected ? style(this.theme, "accent", "▸") : " ";
+		const { icon, color } = runIcon(run);
+		const agent = pad(clip(this.agentName(run), agentWidth), agentWidth);
+		const meta = clip(this.rowMeta(run, width), Math.max(4, Math.floor(width / 3)));
+		// "▸ ● agent  task  meta"
+		const taskWidth = Math.max(
+			0,
+			width - 4 - agentWidth - 2 - visibleLength(meta) - 2,
+		);
+		const task = this.runLabel(run);
+		const taskText = style(
+			this.theme,
+			run.taskLine === null ? "dim" : selected ? "text" : "muted",
+			pad(clip(task, taskWidth), taskWidth),
+		);
+		return `${marker} ${style(this.theme, color, icon)} ${style(this.theme, selected ? "text" : "muted", agent)}  ${taskText}  ${style(this.theme, "dim", meta)}`;
+	}
+
+	/** The selected run's "now / result / error" line. */
+	private summary(
+		run: RunRow,
+		detail: RunDetail | undefined,
+	): { label: string; text: string; color: string } {
+		if (isActive(run.status)) {
+			const activity = detail?.activity;
+			const text =
+				detail === undefined
+					? "…"
+					: activity?.lastTool
+						? `● ${activity.lastTool} · ${plural(activity.toolCalls, "tool call")}`
+						: activity && activity.toolCalls > 0
+							? plural(activity.toolCalls, "tool call")
+							: run.status === "pending"
+								? "waiting to start"
+								: "no tool calls yet";
+			return { label: "now", text, color: "text" };
+		}
+		if (run.status === "completed") {
+			const output = detail?.output;
+			const first = output?.lines.find((line) => line.trim() !== "");
+			return {
+				label: "result",
+				text:
+					detail === undefined
+						? "…"
+						: output?.binary
+							? `binary output (${fmtBytes(output.size)})`
+							: (first?.trim() ?? "no output"),
+				color: output?.binary ? "muted" : "text",
+			};
+		}
+		const reason = failureText(run.tasks.at(-1)?.failureKind ?? null, run.status);
+		const last = detail?.stderr?.lines.at(-1)?.trim();
+		return {
+			label: "error",
+			text: last ? `${reason}: ${last}` : reason,
+			color: "error",
+		};
+	}
+
+	/** Model, effort and speed; tokens and cost once the run finished. */
+	private modelText(run: RunRow): string {
+		const latest = run.tasks.at(-1);
+		const recorded = latest?.modelLabel || run.model;
+		const model = recorded ? splitModel(recorded) : null;
+		const usage = isActive(run.status) ? null : latest?.usage;
+		return [
+			model?.name ?? "",
+			run.thinking ?? model?.thinking ?? "",
+			run.speed ?? "",
+			usage?.tokens ? fmtTokens(usage.tokens) : "",
+			usage?.cost ? fmtCost(usage.cost) : "",
+		]
+			.filter((part) => part.length > 0)
+			.join(" · ");
+	}
+
+	private renderPreview(run: RunRow, width: number): string[] {
+		const label = (name: string) => style(this.theme, "dim", pad(name, 7));
+		const summary = this.summary(run, this.detailFor(run));
+		if (summary.text.length > SUMMARY_MAX_CHARS)
+			summary.text = Array.from(summary.text.slice(0, SUMMARY_MAX_CHARS + 1))
+				.slice(0, SUMMARY_MAX_CHARS)
+				.join("");
+		const lines = [
+			clip(
+				`  ${label(summary.label)}${style(this.theme, summary.color, summary.text)}`,
+				width,
+			),
+		];
+		const model = this.modelText(run);
+		if (model.length > 0)
+			lines.push(
+				clip(`  ${label("model")}${style(this.theme, "muted", model)}`, width),
+			);
+		return lines;
+	}
+
+	/** Header, border, scrolled body, border, footer. */
+	private framed(
+		header: string,
+		body: string[],
+		footer: string,
+		width: number,
+		maxLines: number,
+		styleLine: (line: string) => string = (line) => line,
+	): string[] {
+		const height = Math.max(1, maxLines - 4);
+		const maxScroll = Math.max(0, body.length - height);
+		this.scroll = Math.min(this.scroll, maxScroll);
+		const shown = body.slice(this.scroll, this.scroll + height).map(styleLine);
+		const position =
+			body.length > height
+				? ` · ↑↓ space scroll · ${this.scroll + 1}-${this.scroll + shown.length}/${body.length}`
+				: "";
+		return [
+			header,
+			style(this.theme, "border", border(width)),
+			...shown,
+			style(this.theme, "border", border(width)),
+			style(this.theme, "dim", `${footer}${position}`),
+		];
+	}
+
+	private viewHeader(run: RunRow, suffix: string, width: number): string {
+		const where =
+			resolve(run.sourceCwd) === resolve(this.cwd)
+				? ""
+				: homeRelative(run.sourceCwd);
+		// A long agent name gives way first: the view name and state stay visible.
+		const name = clip(
+			this.agentName(run),
+			Math.max(4, width - 2 - visibleLength(suffix)),
+		);
+		return splitLine(
+			`${style(this.theme, "dim", "‹")} ${bold(this.theme, name)}${suffix}`,
+			style(this.theme, "dim", where),
+			width,
+		);
+	}
+
+	private renderDetailView(
+		run: RunRow,
+		width: number,
+		maxLines: number,
+	): string[] {
+		const detail = this.detailFor(run);
+		const { icon, color } = runIcon(run);
+		const elapsed = fmtElapsed(run.startedAt, run.completedAt);
+		const timing = isActive(run.status)
+			? elapsed
+			: `${elapsed} · ${fmtAge(run.updatedMs)}`;
+		const header = this.viewHeader(
+			run,
+			`  ${style(this.theme, color, `${icon} ${runStatusWord(run.status)}`)} ${style(this.theme, "muted", `· ${timing}`)}`,
+			width,
+		);
+		const body: string[] = [];
+		const textWidth = Math.max(1, width - 2);
+		const section = (title: string): void => {
+			if (body.length > 0) body.push("");
+			body.push(style(this.theme, "accent", title));
+		};
+		const text = (value: string, color = "text", indent = "  "): void => {
+			for (const line of wrapText(value, width - indent.length))
+				body.push(`${indent}${style(this.theme, color, line)}`);
+		};
+		const note = (value: string): void => {
+			body.push(`  ${style(this.theme, "dim", value)}`);
+		};
+		/** The first `limit` wrapped lines; true when some were left out. */
+		const excerpt = (file: TextFile, limit: number, key: string): boolean => {
+			const wrapped = this.wrap(file, textWidth);
+			for (const line of wrapped.slice(0, limit))
+				body.push(line === "" ? "" : `  ${style(this.theme, "text", line)}`);
+			const cut = wrapped.length > limit || file.truncated;
+			if (cut)
+				note(
+					`… ${wrapped.length > limit ? `${wrapped.length - limit} more lines` : "more"} · ${key} to read all`,
+				);
+			return cut;
+		};
+
+		section("Task");
+		let taskCut = false;
+		if (detail === undefined) note("loading…");
+		else if (detail.task?.binary) note("binary, not shown");
+		else if (detail.task === null || detail.task.lines.length === 0)
+			note("not recorded");
+		else taskCut = excerpt(detail.task, DETAIL_TASK_LINES, "t");
+
+		if (isActive(run.status)) {
+			section("Now");
+			const activity = detail?.activity;
+			if (detail === undefined) note("loading…");
+			else if (activity?.lastTool) {
+				for (const [index, line] of wrapText(
+					activity.lastTool,
+					width - 4,
+				).entries())
+					body.push(
+						`  ${index === 0 ? style(this.theme, "accent", "●") : " "} ${line}`,
+					);
+				body.push(
+					`    ${style(this.theme, "muted", `${plural(activity.toolCalls, "tool call")} so far`)}`,
+				);
+			} else if (activity && activity.toolCalls > 0)
+				text(`${plural(activity.toolCalls, "tool call")} so far`, "muted");
+			else note(run.status === "pending" ? "waiting to start" : "no tool calls yet");
+		} else if (run.status === "completed") {
+			section("Result");
+			if (detail === undefined) note("loading…");
+			else if (detail.output?.binary)
+				note(`binary output (${fmtBytes(detail.output.size)}), not shown`);
+			else if (detail.output === null || detail.output.lines.length === 0)
+				note("no output");
+			else excerpt(detail.output, DETAIL_RESULT_LINES, "o");
+		} else {
+			section("Error");
+			text(
+				failureText(run.tasks.at(-1)?.failureKind ?? null, run.status),
+				"error",
+			);
+			// The end of stderr matters most; one huge line must not fill the view.
+			const stderr = detail?.stderr;
+			const wrapped =
+				stderr && !stderr.binary ? this.wrap(stderr, textWidth) : [];
+			if (wrapped.length > DETAIL_STDERR_ROWS)
+				note("… earlier lines · l to read all");
+			for (const line of wrapped.slice(-DETAIL_STDERR_ROWS))
+				body.push(`  ${style(this.theme, "muted", line)}`);
+			if (detail?.activity?.lastTool)
+				note(`last tool: ${detail.activity.lastTool}`);
+		}
+
+		const model = this.modelText(run);
+		if (model.length > 0) {
+			section("Model");
+			text(model, "muted");
+		}
+		if (run.childSummary !== undefined) {
+			section("Children");
+			const failures = childFailureCount(run.childSummary);
+			text(
+				`${run.childSummary.total} total · ${run.childSummary.running} running · ${failures} failed`,
+				failures > 0 ? "error" : "muted",
+			);
+		}
+
+		const keys = [
+			taskCut ? "t task" : "",
+			detail?.output && detail.output.lines.length > 0 ? "o output" : "",
+			detail?.stderr && detail.stderr.lines.length > 0 ? "l stderr" : "",
+			"i info",
+			"esc back",
+		].filter(Boolean);
+		return this.framed(header, body, keys.join(" · "), width, maxLines);
+	}
+
+	private renderInfoView(
+		run: RunRow,
+		width: number,
+		maxLines: number,
+	): string[] {
+		const latest = run.tasks.at(-1);
+		const detail = this.detailFor(run);
+		const rows: Array<[string, string]> = [
+			["run", run.runId],
+			[
+				"attempt",
+				latest === undefined
+					? "—"
+					: run.tasks.length > 1
+						? `${run.tasks.length}/${run.tasks.length} · ${latest.attemptId}`
+						: latest.attemptId,
+			],
+		];
+		if (run.tasks.length > 1)
+			rows.push([
+				"attempts",
+				run.tasks
+					.map((task) => `${task.attemptId} ${statusLabel(task.status)}`)
+					.join(", "),
+			]);
+		rows.push(
+			[
+				"status",
+				`${runStatusDetail(run)}${latest?.failureKind ? ` · ${latest.failureKind}` : ""}`,
+			],
+			["backend", run.backend],
+			["started", localTime(run.startedAt)],
+			["finished", localTime(run.completedAt)],
+			["workspace", homeRelative(run.sourceCwd)],
+			["runs dir", run.runsDir],
+			[
+				"worktree",
+				latest?.worktreePath ? homeRelative(latest.worktreePath) : "—",
+			],
+			["result", latest?.resultPath ?? "—"],
+			["output", latest?.logPath ?? "—"],
+		);
+		if (run.dependency !== null) rows.push(["dependency", run.dependency]);
+		const latestChild = run.childSummary?.latestFailure;
+		if (latestChild)
+			rows.push([
+				"child failed",
+				`${latestChild.childRunId}${latestChild.taskId ? `/${latestChild.taskId}` : ""}${latestChild.failureKind ? ` · ${latestChild.failureKind}` : ""}`,
+			]);
+		const labelWidth = Math.max(...rows.map(([label]) => label.length)) + 2;
+		const body: string[] = [];
+		for (const [label, value] of rows) {
+			const wrapped = wrapText(
+				oneLine(value, this.currentSessionId),
+				width - labelWidth,
+			);
+			wrapped.forEach((line, index) => {
+				body.push(
+					`${style(this.theme, "dim", pad(index === 0 ? label : "", labelWidth))}${style(this.theme, "text", line)}`,
+				);
+			});
+		}
+		if (detail !== undefined && detail.events.length > 0) {
+			body.push("", style(this.theme, "accent", "Events"));
+			for (const event of detail.events)
+				for (const line of wrapText(event, width - 2))
+					body.push(`  ${style(this.theme, "muted", line)}`);
+		}
+		return this.framed(
+			this.viewHeader(run, style(this.theme, "muted", " · info"), width),
+			body,
+			"esc back",
+			width,
+			maxLines,
+		);
+	}
+
+	private renderTextView(
+		run: RunRow,
+		kind: TextViewKind,
+		width: number,
+		maxLines: number,
+	): string[] {
+		const loaded =
+			this.text?.key === run.key && this.text.kind === kind
+				? this.text
+				: undefined;
+		const file = loaded?.file;
+		let body: string[];
+		let styleLine = (line: string) => style(this.theme, "dim", line);
+		if (loaded === undefined) body = ["loading…"];
+		else if (file?.binary)
+			body = [`Binary ${TEXT_VIEW_TITLES[kind]} (${fmtBytes(file.size)}), not shown.`];
+		else if (file === null || file === undefined || file.lines.length === 0)
+			body = [`No ${TEXT_VIEW_TITLES[kind]} recorded.`];
+		else {
+			// Only the shown lines are styled; the wrap is cached per width.
+			body = this.wrap(file, width);
+			styleLine = (line) => style(this.theme, "text", line);
+		}
+		const cut =
+			file?.truncated === true
+				? kind === "stderr"
+					? " · last 2 MB"
+					: " · first 2 MB"
+				: "";
+		return this.framed(
+			this.viewHeader(
+				run,
+				style(this.theme, "muted", ` · ${TEXT_VIEW_TITLES[kind]}${cut}`),
+				width,
+			),
+			body,
+			"esc back",
+			width,
+			maxLines,
+			styleLine,
+		);
 	}
 }
 
@@ -1740,7 +2424,7 @@ export type PanelHostContext = Pick<
 
 export async function showSubagentPanel(
 	ctx: PanelHostContext,
-	options: { runKey?: string } = {},
+	options: { runKey?: string; view?: "list" | "detail" } = {},
 ): Promise<void> {
 	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		ctx.ui.notify?.(
@@ -1764,6 +2448,7 @@ export async function showSubagentPanel(
 				done,
 				currentSessionId,
 				options.runKey,
+				options.view,
 			),
 	);
 }

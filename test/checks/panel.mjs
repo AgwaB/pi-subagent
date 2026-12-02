@@ -37,6 +37,15 @@ function renderText(component, width = 120) {
 	return stripAnsi(component.render(width).join("\n"));
 }
 
+/** List rows: selection marker, state icon, agent, task. */
+function rowLines(text) {
+	return text.split("\n").filter((line) => /^[▸ ] [●○✓✗!] /.test(line));
+}
+
+function selectedLine(text) {
+	return text.split("\n").find((line) => line.startsWith("▸ ")) ?? "";
+}
+
 // Independent display-width oracle: wide East Asian / fullwidth / emoji code
 // points occupy 2 terminal columns. Mirrors how the host TUI validates lines.
 function displayWidth(text) {
@@ -380,7 +389,10 @@ async function main() {
 		const empty = await runCommand("panel");
 		assert.ok(empty.component, "empty panel should open");
 		await waitFor(
-			() => renderText(empty.component).includes("No subagent runs found"),
+			() =>
+				renderText(empty.component).includes(
+					"No subagent runs in this workspace",
+				),
 			"empty render",
 		);
 		empty.component.handleInput("q");
@@ -552,257 +564,206 @@ async function main() {
 			"runs render",
 		);
 		let text = renderText(component);
-		assert.match(text, /Subagents/);
-		assert.match(text, /live/);
-		assert.match(text, /run_active/);
-		assert.match(
-			text,
-			/^▸ run_active/m,
-			"first run should be selected by default",
+		assert.match(text, /Subagents · this workspace/, "cwd is the default scope without a session id");
+		assert.match(text, /2 running · \d+ done · \d+ failed/, "header counts runs by state");
+		let rows = rowLines(text);
+		assert.match(rows[0], /^▸ /, "first run should be selected by default");
+		assert.ok(
+			rows.slice(0, 2).every((row) => /^[▸ ] [●○] /.test(row)),
+			`active runs come first: ${rows.slice(0, 3).join(" | ")}`,
 		);
-		assert.match(text, /running/);
-		assert.match(text, /RUN/);
-		assert.match(text, /Run ID/);
-		assert.match(text, /WORKSPACE/);
-		assert.match(text, /ATTEMPT/);
-		assert.match(text, /Selected/);
-		assert.match(text, /Result/);
-		assert.match(text, /Started/);
-		assert.match(text, /Completed/);
-		assert.match(text, /Children/);
-		assert.match(text, /child failures: 1/);
-		assert.match(text, /run_child_panel/);
-		assert.match(text, /LOG TAIL/);
-		assert.match(text, /attempt-1/);
-		assert.match(text, /attempt-2/);
-		assert.match(text, /active attempt two result/);
-		assert.match(text, /scope:/);
+		assert.match(text, /run_active/, "a run without a recorded task shows its run id");
 		assert.match(
 			text,
-			/\[cwd\]/,
-			"cwd should be the default scope when no session id is available",
-		);
-		assert.match(text, /status:/);
-		assert.match(text, /\[all\]/, "all should be the default status filter");
-		assert.match(
-			text,
-			/session: this conversation · cwd: this workspace · all: global index/,
+			/↑↓ select · enter open · tab conversation \/ workspace \/ all/,
+			"footer lists the keys and the scope tabs",
 		);
 		assert.doesNotMatch(
 			text,
-			/active \+ recent 20/,
-			"recent20 tab should be removed",
+			/Run ID|LOG TAIL|WORKSPACE|scope:|status:|shown|updated/,
+			"the list keeps diagnostics out",
 		);
 		assert.doesNotMatch(
 			text,
 			/\binline\b|\bheadless\b|\btmux\b/,
-			"backend labels should stay hidden in the panel",
+			"backend labels should stay hidden in the list",
 		);
 		assert.doesNotMatch(text, /follow/, "follow toggle should not appear");
-		text = renderText(component);
-		assert.match(text, /gpt-5\.5-low/, "model metadata should render");
+		for (let index = 0; index < 5 && !selectedLine(text).includes("run_active"); index += 1) {
+			component.handleInput("down");
+			text = renderText(component);
+		}
+		assert.match(selectedLine(text), /run_active/);
+		await waitFor(
+			() => /model\s+gpt-5\.5-low/.test(renderText(component)),
+			"preview shows the selected run's model",
+		);
+		await waitFor(
+			() => /now\s+no tool calls yet/.test(renderText(component)),
+			"preview says what a running run is doing",
+		);
 		assert.doesNotMatch(
-			text,
+			renderText(component),
 			/dead-thinking-probe/,
 			"panel should not read nonexistent root-level thinking metadata",
 		);
 
+		// Only Enter opens the detail view; i, o and esc move between views.
+		component.handleInput("\u001b[C");
+		assert.match(renderText(component), /Subagents · this workspace/, "→ does not open the detail");
+		component.handleInput("\r");
+		await waitFor(
+			() => /Children/.test(renderText(component)),
+			"detail view",
+		);
+		text = renderText(component);
+		assert.match(text, /‹ subagent\s+● running/);
+		assert.match(text, /Task\n\s+not recorded/);
+		assert.match(text, /Now\n\s+no tool calls yet/);
+		assert.match(text, /Children\n\s+1 total · 0 running · 1 failed/);
+		assert.match(text, /o output · i info · esc back/);
+		assert.doesNotMatch(text, /Run ID|attempt-1|\.pi\/agent\/runs/, "ids and paths wait behind i");
+		component.handleInput("i");
+		text = renderText(component);
+		assert.match(text, /‹ subagent · info/);
+		assert.match(text, /run\s+run_active/);
+		assert.match(text, /attempt\s+2\/2 · attempt-2/);
+		assert.match(text, /attempts\s+attempt-1 running, attempt-2 done/);
+		assert.match(text, /child failed\s+run_child_panel\/task-4 · model/);
+		assert.match(text, /result\s+\.pi\/agent\/runs\/run_active\/attempts\/attempt-2\/result\.json/);
+		assert.match(text, /Events\n[\s\S]*child\.failed · child model failed/);
+		component.handleInput("\u001b");
+		assert.match(renderText(component), /‹ subagent\s+● running/, "esc returns from info to detail");
+		component.handleInput("o");
+		await waitFor(
+			() => renderText(component).includes("active attempt two result"),
+			"output view",
+		);
+		assert.match(renderText(component), /‹ subagent · output/);
+		component.handleInput("\u001b");
+		component.handleInput("\u001b[D");
+		assert.match(renderText(component), /Subagents · this workspace/, "← returns to the list");
+
 		// Regression: CJK / wide-character content must not overflow the terminal
 		// width. Code-unit length under-counts wide chars, so a narrow terminal
 		// would otherwise emit a line wider than `width` and crash the host TUI.
+		// Tabs count as zero columns in the host but draw as up to 8.
 		const cjkLog =
-			"지금 터미널 current folder에는 기존 큰 세션 하나만 보이고, Telegram의 최근 세션들은 root-level에만 있어서 안 보이는 상황입니다. 复制不是硬链接 🚀🚀🚀";
+			"지금 터미널 current folder에는 기존 큰 세션 하나만 보이고, Telegram의 최근 세션들은 root-level에만 있어서 안 보이는 상황입니다. 复制不是硬链接 🚀🚀🚀\tTAB\tSEPARATED";
 		await writeRun(cwd, "run_cjk", "attempt-1", {
 			status: "running",
 			backend: "headless",
 			log: cjkLog,
 			completedAt: null,
 		});
+		await writeFile(
+			join(cwd, ".pi/agent/runs/run_cjk/attempts/attempt-1/task.md"),
+			`${cjkLog}\n${cjkLog}\n`,
+		);
 		component.handleInput("r");
 		await waitFor(
-			() => renderText(component).includes("run_cjk"),
-			"cjk run appears",
+			() => renderText(component).includes("지금 터미널"),
+			"cjk run appears with its task line",
 		);
-		// Regression: even below the preferred layout width, custom panel lines must
-		// respect the host-provided terminal width instead of emitting 48-column rows.
-		for (const renderWidth of [30, 41, 48, 72, 120, 200, 272]) {
-			const rawLines = component.render(renderWidth);
-			for (const rawLine of rawLines) {
-				assert.ok(
-					displayWidth(rawLine) <= renderWidth,
-					`rendered line exceeds width ${renderWidth}: ${displayWidth(rawLine)} cols`,
-				);
+		const assertFits = (label) => {
+			// Regression: even below the preferred layout width, custom panel lines
+			// must respect the host-provided terminal width.
+			for (const renderWidth of [30, 41, 48, 72, 120, 200, 272]) {
+				for (const rawLine of component.render(renderWidth)) {
+					assert.ok(
+						displayWidth(rawLine) <= renderWidth,
+						`${label}: line exceeds width ${renderWidth}: ${displayWidth(rawLine)} cols`,
+					);
+					assert.doesNotMatch(rawLine, /\t/, `${label}: tabs must not reach the terminal`);
+				}
 			}
-		}
-
-		const beforeEnter = renderText(component);
+		};
+		assertFits("list");
+		rows = rowLines(renderText(component));
+		const cjkIndex = rows.findIndex((row) => row.includes("지금 터미널"));
+		const selectedIndex = rows.findIndex((row) => row.startsWith("▸ "));
+		for (let index = selectedIndex; index > cjkIndex; index -= 1)
+			component.handleInput("up");
+		for (let index = selectedIndex; index < cjkIndex; index += 1)
+			component.handleInput("down");
+		assert.match(selectedLine(renderText(component)), /지금 터미널/);
 		component.handleInput("\r");
-		assert.equal(renderText(component), beforeEnter, "enter should be a no-op");
+		await waitFor(() => /Task\n\s+지금/.test(renderText(component)), "cjk detail");
+		assertFits("detail");
+		component.handleInput("t");
+		await waitFor(() => /· task/.test(renderText(component)), "cjk task view");
+		assertFits("task view");
+		component.handleInput("\u001b");
+		component.handleInput("o");
+		await waitFor(() => renderText(component).includes("TAB"), "cjk output view");
+		assertFits("output view");
+		component.handleInput("\u001b");
+		component.handleInput("i");
+		assertFits("info view");
+		component.handleInput("\u001b");
+		component.handleInput("\u001b");
 
+		// Selection wraps at both ends and follows ↑↓ in any key encoding.
+		const runKeys = () => component.snapshot.runs.map((run) => run.runId);
+		const selectedRunId = () => component.snapshot.runs[component.selectedRun]?.runId;
+		while (component.selectedRun !== 0) component.handleInput("up");
 		component.handleInput("up");
-		assert.match(
-			renderText(component),
-			/^▸ run_cjk/m,
-			"up should move to the first run when a newer run appears above the selection",
-		);
-		component.handleInput("up");
-		assert.match(
-			renderText(component),
-			/^▸ run_scroll_\d\d/m,
-			"up on the first run should wrap to the last shown run",
-		);
+		assert.equal(selectedRunId(), runKeys().at(-1), "up on the first run should wrap to the last shown run");
 		component.handleInput("\u001b[B");
-		assert.match(
-			renderText(component),
-			/^▸ run_cjk/m,
-			"down on the last shown run should wrap to the first run",
-		);
+		assert.equal(selectedRunId(), runKeys()[0], "down on the last shown run should wrap to the first run");
 		component.handleInput("\u001b[B");
-		assert.match(
-			renderText(component),
-			/^▸ run_active/m,
-			"down should move from the first run to the next run",
-		);
-		component.handleInput("\u001b[B");
+		assert.equal(selectedRunId(), runKeys()[1], "down should move to the next run");
+		component.handleInput("\u001b[1;2B");
+		assert.equal(selectedRunId(), runKeys()[2], "modified down sequence should move run selection");
+		component.handleInput("k");
+		assert.equal(selectedRunId(), runKeys()[1], "k should move up");
+
 		text = renderText(component);
-		assert.match(text, /run_queued/, "down should move run selection");
-		component.handleInput("up");
-		assert.match(
-			renderText(component),
-			/run_active/,
-			"named up key should move run selection",
-		);
-		text = renderText(component);
-		assert.match(
-			text,
-			/23\/30 shown/,
-			"default all view should show all active runs plus 20 recent terminal runs",
-		);
+		assert.equal(component.snapshot.runs.length, 23, "all active runs plus 20 recent finished runs");
+		assert.equal(component.snapshot.totalRuns, 30);
 		assert.doesNotMatch(
 			text,
 			/run_failed/,
 			"older terminal runs should be hidden before show more even when failed",
 		);
-		assert.match(
-			text,
-			/m show more/,
-			"hidden older runs should expose in-panel show more action",
-		);
+		assert.match(text, /m more · q close/, "hidden older runs expose show more");
 		component.handleInput("m");
 		await waitFor(
-			() => /30\/30 shown/.test(renderText(component)),
+			() => component.snapshot.runs.length === 30,
 			"show more reveals all matching rows",
 		);
-		text = renderText(component);
-		assert.doesNotMatch(
-			text,
-			/m show more/,
-			"show more hint should hide when all matching rows are visible",
-		);
-		component.handleInput("up");
-		component.handleInput("up");
-		assert.match(
-			renderText(component),
-			/^▸ run_done/m,
-			"show more should include older terminal runs in navigation",
-		);
-		component.handleInput("\u001b[B");
-		component.handleInput("\u001b[1;2B");
-		assert.match(
-			renderText(component),
-			/run_active/,
-			"modified down sequence should move run selection",
-		);
-		for (let index = 0; index < 20; index += 1) component.handleInput("down");
-		assert.match(
-			renderText(component),
-			/^▸ run_scroll_/m,
-			"run list should scroll with selection",
-		);
+		assert.doesNotMatch(renderText(component), /m more/, "show more hint hides when nothing is hidden");
+		while (component.selectedRun !== 0) component.handleInput("up");
+		for (let index = 0; index < 29; index += 1) component.handleInput("down");
+		assert.equal(selectedRunId(), runKeys().at(-1), "show more includes older runs in navigation");
+		assert.ok(selectedLine(renderText(component)).length > 0, "run list should scroll with selection");
 
-		component.handleInput("\t");
-		component.handleInput("\u001b[C");
-		component.handleInput("\u001b[C");
-		await waitFor(() => {
-			const current = renderText(component);
-			return (
-				current.includes("[completed]") &&
-				current.includes("run_scroll_") &&
-				!current.includes("run_failed")
-			);
-		}, "completed filter");
-		text = renderText(component);
-		assert.doesNotMatch(
-			text,
-			/run_failed/,
-			"completed filter should hide failed runs",
-		);
-
-		component.handleInput("\u001b[C");
-		await waitFor(() => {
-			const current = renderText(component);
-			return (
-				current.includes("[failed]") &&
-				current.includes("run_failed") &&
-				!current.includes("run_done")
-			);
-		}, "failed filter");
-		text = renderText(component);
-		assert.doesNotMatch(
-			text,
-			/run_done/,
-			"failed filter should hide completed runs",
-		);
-		assert.doesNotMatch(
-			text,
-			/run_retry_success/,
-			"failed filter should hide runs whose latest retry completed",
-		);
-
-		component.handleInput("\u001b[D");
+		// Manual refresh re-reads the open output view.
+		while (component.snapshot.runs[component.selectedRun]?.status !== "completed")
+			component.handleInput("up");
+		const doneRun = component.snapshot.runs[component.selectedRun];
+		component.handleInput("\r");
+		component.handleInput("o");
+		const doneOutput = (await readFile(doneRun.tasks.at(-1).outputFile, "utf8")).trim();
 		await waitFor(
-			() =>
-				renderText(component).includes("[completed]") &&
-				renderText(component).includes("run_scroll_"),
-			"left/completed filter",
+			() => renderText(component).includes(doneOutput),
+			"output view of a finished run",
 		);
-
-		const completedRunIds = [
-			"run_done",
-			...Array.from(
-				{ length: 24 },
-				(_, index) => `run_scroll_${String(index).padStart(2, "0")}`,
-			),
-		];
-		await Promise.all(
-			completedRunIds.map((runId) =>
-				writeFile(
-					join(
-						cwd,
-						".pi/agent/runs",
-						runId,
-						"attempts",
-						"attempt-1",
-						"output.log",
-					),
-					`${runId}\nnew live tail\n`,
-				),
-			),
-		);
+		await writeFile(doneRun.tasks.at(-1).outputFile, `${doneRun.runId}\nnew live tail\n`);
 		component.handleInput("r");
 		await waitFor(
 			() => renderText(component).includes("new live tail"),
-			"manual refresh updates log tail",
-		);
-
-		component.handleInput("\r");
-		assert.ok(
-			renderText(component).includes("new live tail"),
-			"enter no-op should keep detail visible",
+			"manual refresh updates the output view",
 		);
 		component.handleInput("ctrl+[");
-		assert.equal(panel.closeCount(), 1, "escape/ctrl+[ should close panel");
-
+		component.handleInput("ctrl+[");
+		assert.equal(panel.closeCount(), 0, "esc steps back before closing");
+		component.handleInput("\t");
+		assert.match(renderText(component), /Subagents · all workspaces/, "tab switches the scope");
+		component.handleInput("\u001b[Z");
+		assert.match(renderText(component), /Subagents · this workspace/, "shift+tab switches back");
+		component.handleInput("ctrl+[");
+		assert.equal(panel.closeCount(), 1, "escape/ctrl+[ on the list should close the panel");
 		const sessionId = "session-current-123";
 		const otherSessionId = "session-other-456";
 		const otherCwd = join(tempRoot, "other-workspace");
@@ -879,7 +840,8 @@ async function main() {
 		await waitFor(() => {
 			const current = renderText(scoped.component);
 			return (
-				current.includes("[session]") && current.includes("run_session_current")
+				current.includes("this conversation") &&
+				current.includes("run_session_current")
 			);
 		}, "session scope render");
 		text = renderText(scoped.component);
@@ -900,12 +862,12 @@ async function main() {
 		);
 		assert.match(
 			text,
-			/run_registry_fresh_active[^\n]*running/,
+			/● subagent\s+run_registry_fresh_active/,
 			"fresh registry heartbeat should keep old active result files running",
 		);
 		assert.doesNotMatch(
 			text,
-			/run_registry_fresh_active[^\n]*failed/,
+			/✗ subagent\s+run_registry_fresh_active/,
 			"fresh registry heartbeat should not render as stale failed",
 		);
 		assert.match(
@@ -935,11 +897,11 @@ async function main() {
 		const racing = await runCommand("panel", {
 			sessionManager: { getSessionId: () => sessionId },
 		});
-		racing.component.handleInput("\u001b[C");
+		racing.component.handleInput("\t");
 		const switchedAt = Date.now();
 		assert.match(
 			renderText(racing.component),
-			/\[cwd\][\s\S]*Loading cwd runs/,
+			/this workspace[\s\S]*Loading this workspace/,
 			"an unloaded scope should render a loading state, not stale rows",
 		);
 		let sawPreviousScopeRows = false;
@@ -947,7 +909,9 @@ async function main() {
 			const current = renderText(racing.component);
 			if (current.includes("run_session_other_cwd"))
 				sawPreviousScopeRows = true;
-			return current.includes("[cwd]") && current.includes("run_active");
+			return (
+				current.includes("this workspace") && current.includes("run_active")
+			);
 		}, "cwd scope after a mid-load switch");
 		assert.equal(
 			sawPreviousScopeRows,
@@ -958,37 +922,23 @@ async function main() {
 			Date.now() - switchedAt < 1_500,
 			"a queued scope switch should load before the next live tick",
 		);
-		// Status filters re-project loaded data synchronously (no disk reload).
-		racing.component.handleInput("\t");
-		racing.component.handleInput("\u001b[C");
-		text = renderText(racing.component);
-		assert.match(text, /\[running\]/, "status filter should switch");
-		assert.doesNotMatch(text, /Loading/);
-		const filteredStatuses = [...text.matchAll(/^[▸ ] run_\S+\s+(\S+)/gm)].map(
-			(match) => match[1],
-		);
-		assert.ok(filteredStatuses.length > 0, "running filter should list runs");
-		assert.ok(
-			filteredStatuses.every((status) => /^(running|pending)\b/.test(status)),
-			`status filter should apply immediately without a reload: ${filteredStatuses.join(",")}`,
-		);
-		racing.component.handleInput("\u001b[D");
 		// Returning to a scope loaded earlier shows its rows at once.
 		racing.component.handleInput("\u001b[Z");
-		racing.component.handleInput("\u001b[D");
 		text = renderText(racing.component);
 		assert.match(
 			text,
-			/\[session\][\s\S]*run_session_current/,
+			/this conversation[\s\S]*run_session_current/,
 			"a previously loaded scope should render cached rows immediately",
 		);
 		assert.doesNotMatch(text, /Loading/);
 		racing.component.handleInput("q");
 
-		scoped.component.handleInput("\u001b[C");
+		scoped.component.handleInput("\t");
 		await waitFor(() => {
 			const current = renderText(scoped.component);
-			return current.includes("[cwd]") && current.includes("run_active");
+			return (
+				current.includes("this workspace") && current.includes("run_active")
+			);
 		}, "cwd scope render");
 		text = renderText(scoped.component);
 		assert.match(
@@ -996,9 +946,9 @@ async function main() {
 			/run_active/,
 			"cwd scope should include legacy cwd-local runs",
 		);
-		assert.match(
-			text,
-			/^▸ run_cjk/m,
+		assert.equal(
+			scoped.component.selectedRun,
+			0,
 			"scope changes should select the first run instead of preserving a previous-scope run",
 		);
 		assert.doesNotMatch(
@@ -1007,11 +957,12 @@ async function main() {
 			"cwd scope should not scan other workspaces",
 		);
 
-		scoped.component.handleInput("\u001b[C");
+		scoped.component.handleInput("\t");
 		await waitFor(() => {
 			const current = renderText(scoped.component);
 			return (
-				current.includes("[all]") && current.includes("run_session_other_owner")
+				current.includes("all workspaces") &&
+				current.includes("run_session_other_owner")
 			);
 		}, "all scope render");
 		text = renderText(scoped.component);
@@ -1030,15 +981,10 @@ async function main() {
 			/run_active/,
 			"all scope should include current cwd legacy runs without backfilling locators",
 		);
-		assert.match(
+		assert.doesNotMatch(
 			text,
-			/stale 1/,
-			"stale locators should be counted and hidden",
-		);
-		assert.match(
-			text,
-			/skipped [12]/,
-			"malformed/skipped locator entries should be counted",
+			/run_stale|stale \d|skipped \d/,
+			"missing and malformed locators are left out without diagnostics in the list",
 		);
 		process.env.PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS = "0";
 		await writeFile(
@@ -1069,21 +1015,25 @@ async function main() {
 			);
 		}
 		scoped.component.handleInput("r");
-		await waitFor(() => {
-			const match = renderText(scoped.component).match(/(\d+)\/(\d+) shown/);
-			return match !== null && Number(match[1]) < Number(match[2]);
-		}, "all scope should cap default terminal rows at 50");
+		await waitFor(
+			() =>
+				scoped.component.snapshot.runs.length <
+				scoped.component.snapshot.totalRuns,
+			"all scope should cap default terminal rows at 50",
+		);
 		text = renderText(scoped.component);
 		assert.match(
 			text,
-			/m show more/,
+			/m more/,
 			"all scope cap should expose show more when older runs are hidden",
 		);
 		scoped.component.handleInput("m");
-		await waitFor(() => {
-			const match = renderText(scoped.component).match(/(\d+)\/(\d+) shown/);
-			return match !== null && Number(match[1]) === Number(match[2]);
-		}, "all scope show more should reveal all hidden terminal rows");
+		await waitFor(
+			() =>
+				scoped.component.snapshot.runs.length ===
+				scoped.component.snapshot.totalRuns,
+			"all scope show more should reveal all hidden terminal rows",
+		);
 		scoped.component.handleInput("q");
 		assert.equal(scoped.closeCount(), 1, "q should close session-scoped panel");
 
@@ -1130,17 +1080,17 @@ async function main() {
 		text = renderText(dead.component);
 		assert.match(
 			text,
-			/run_dead_active\s+failed/,
+			/✗ subagent\s+run_dead_active[^\n]*stopped responding/,
 			"a run whose recorded-active attempts all died should render failed",
 		);
 		assert.match(
 			text,
-			/run_retry_pending\s+running/,
+			/● subagent\s+run_retry_pending/,
 			"a running run without dead attempts should stay running",
 		);
 		assert.match(
 			text,
-			/live · 1 active · 1 failed/,
+			/· this conversation\s+1 running · 1 failed\n/,
 			"a dead run must not count as active",
 		);
 		dead.component.handleInput("q");
@@ -1167,8 +1117,16 @@ async function main() {
 			"cwd scope should include indexed runs under a custom runsDir",
 		);
 		text = renderText(nested.component);
-		assert.match(text, /\[cwd\]/, "no session id defaults to the cwd scope");
-		assert.match(text, /1\/1 shown/, "other workspaces' indexed runs stay out");
+		assert.match(
+			text,
+			/this workspace/,
+			"no session id defaults to the cwd scope",
+		);
+		assert.equal(
+			rowLines(text).length,
+			1,
+			"other workspaces' indexed runs stay out",
+		);
 		nested.component.handleInput("q");
 
 		const executeCwd = join(tempRoot, "execute-workspace");
@@ -1221,19 +1179,19 @@ async function main() {
 						"usage warning",
 						"non-tui guard",
 						"empty state",
-						"full panel render",
-						"wide-character lines never exceed terminal width",
-						"structured detail sections and always-visible logs",
+						"list render",
+						"enter detail, i info, o output, esc/← back",
+						"wide-character and tab lines never exceed terminal width",
 						"run selection",
 						"run-list scrolling",
-						"all/failed/completed filters",
-						"manual refresh/live data reload",
-						"enter no-op",
+						"show more",
+						"manual refresh reloads the open view",
+						"tab scope switching",
 						"q/escape close",
 						"session/cwd/all scope switching",
 						"registry-backed active result freshness",
 						"deterministic panel clock and model metadata",
-						"stale/malformed global locator accounting",
+						"stale/malformed locators left out of the list",
 						"old global locator pruning",
 						"raw session id redaction",
 						"tool execute argument order compatibility",
