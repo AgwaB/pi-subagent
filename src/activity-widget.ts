@@ -25,13 +25,15 @@ import {
 	moveFocus,
 	setFocus,
 } from "./below-editor-focus.ts";
-import { onRunLocatorWritten } from "./orchestrate/run-ref.ts";
+import { onRunLocatorWritten, watchRunLocators } from "./orchestrate/run-ref.ts";
 import { readPreferences, writePreferences } from "./preferences.ts";
 
 export const ACTIVITY_WIDGET_KEY = "subagent-activity";
 /** Highest of the cooperating below-editor widgets (agent-workflow's sits below). */
 const FOCUS_RANK = 100;
 const POLL_MS = 1_500;
+/** With nothing shown, still look for runs other processes start. */
+const IDLE_POLL_MS = 5_000;
 const SPINNER_MS = 120;
 /** Finished runs stay in the widget this long after they complete. */
 const RECENT_TERMINAL_MS = 30_000;
@@ -307,11 +309,13 @@ export class ActivityWidget {
 
 	private schedulePoll(): void {
 		if (!this.timers || this.disposed || this.pollTimer !== undefined) return;
-		if (this.inFlight.size === 0 && this.shown.length === 0) return;
+		// Idle: a detached process (e.g. subagent-dispatch) may start a run that
+		// this process never hears about, so keep looking at a slower pace.
+		const idle = this.inFlight.size === 0 && this.shown.length === 0;
 		this.pollTimer = setTimeout(() => {
 			this.pollTimer = undefined;
 			void this.refresh();
-		}, POLL_MS);
+		}, idle ? IDLE_POLL_MS : POLL_MS);
 		this.pollTimer.unref?.();
 	}
 
@@ -411,7 +415,10 @@ export function registerActivityWidget(
 	let widget: ActivityWidget | undefined;
 	let loader: SessionActivityLoader | undefined;
 	let sessionCtx: ExtensionContext | undefined;
+	let stopWatching: (() => void) | undefined;
 	const reset = () => {
+		stopWatching?.();
+		stopWatching = undefined;
 		widget?.dispose();
 		widget = undefined;
 		loader = undefined;
@@ -424,7 +431,11 @@ export function registerActivityWidget(
 		const sessionLoader = createSessionActivityLoader(sessionId);
 		loader = sessionLoader;
 		const current = new ActivityWidget(ctx, {
-			load: () => sessionLoader.load(),
+			// Discovery also finds runs other processes started for this session.
+			load: async () => {
+				await sessionLoader.discover().catch(() => undefined);
+				return sessionLoader.load();
+			},
 			openRun: (run, options) =>
 				showSubagentPanel(ctx, {
 					runKey: run.key,
@@ -432,14 +443,26 @@ export function registerActivityWidget(
 				}),
 		});
 		widget = current;
+		// A detached process (e.g. a subagent-dispatch coordinator) writes its
+		// locator outside this process; react to it without waiting for a poll.
+		stopWatching = watchRunLocators((runId) => {
+			if (widget !== current) return;
+			void sessionLoader
+				.trackRunId(runId)
+				.then((added) => {
+					if (added) return current.refresh();
+				})
+				.catch(() => undefined);
+		});
 		// A resumed session (or a re-enabled widget) may have runs in flight.
 		void sessionLoader
 			.seed(Date.now() - SEED_LOOKBACK_MS)
 			.catch(() => undefined)
 			.then(() => current.refresh());
 	};
-	// Every run start writes a locator; follow this session's new runs
-	// without scanning the global index.
+	// Every run start writes a locator; follow this session's new runs from
+	// this process at once. Runs from other processes arrive through the
+	// watcher and the loader's throttled discovery.
 	onRunLocatorWritten((locator) => {
 		if (loader === undefined || widget === undefined) return;
 		loader.track(locator);

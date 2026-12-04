@@ -380,6 +380,45 @@ async function registryAndPanelChecks() {
 			"locator writes for this session are tracked",
 		);
 
+		// Runs another process starts (no in-process locator event) are found by
+		// throttled discovery and by run id from the index watcher.
+		const external = panelModule.createSessionActivityLoader(sessionId);
+		const startedAt = Date.now();
+		await external.seed(startedAt - 1_000);
+		const seededIds = (await external.load()).map((run) => run.runId);
+		const lateId = artifacts.createRunId(new Date(startedAt + 1_000));
+		await writeSessionRun(lateId, "dispatched");
+		await external.discover(startedAt + 1_000);
+		assert.ok(
+			!(await external.load()).some((run) => run.runId === lateId),
+			"discovery is throttled right after a seed",
+		);
+		await external.discover(startedAt + 10_000);
+		assert.ok(
+			(await external.load()).some((run) => run.runId === lateId && run.agent === "dispatched"),
+			"discovery finds a run started outside this process",
+		);
+		assert.ok(seededIds.every((id) => id !== lateId));
+		const watched = panelModule.createSessionActivityLoader(sessionId);
+		const watchedId = artifacts.createRunId();
+		await writeSessionRun(watchedId, "watched");
+		assert.equal(await watched.trackRunId(watchedId), true, "a run id from the watcher is followed");
+		assert.equal(await watched.trackRunId(watchedId), false, "an already followed run is not reported again");
+		assert.equal(await watched.trackRunId("run_foreign"), false, "another session's run is ignored");
+		assert.equal(await watched.trackRunId("run_missing"), false, "a missing locator is ignored");
+		assert.ok((await watched.load()).some((run) => run.runId === watchedId));
+
+		// The index watcher reports run ids written by any writer.
+		const seen = [];
+		const stop = runRef.watchRunLocators((runId) => seen.push(runId));
+		const announcedId = artifacts.createRunId();
+		await writeSessionRun(announcedId, "announced");
+		const watchDeadline = Date.now() + 2_000;
+		while (!seen.includes(announcedId) && Date.now() < watchDeadline)
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		stop();
+		assert.ok(seen.includes(announcedId), "the index watcher reports a new locator");
+
 		const second = loaded.find((run) => run.runId === secondId);
 		let component;
 		await panelModule.showSubagentPanel(
