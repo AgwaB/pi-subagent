@@ -48,6 +48,7 @@ const probeValues = {
 	onComplete: "return",
 	timeoutMs: 1000,
 	model: "provider/model",
+	session: { mode: "fresh", keep: true },
 	tools: ["read"],
 	systemPrompt: "prompt",
 	skills: ["skill"],
@@ -93,6 +94,9 @@ for (const key of schemaKeys) {
 		`schema key "${key}" must be accepted by validateResolveInput: ${validation.ok ? "" : validation.failure.error}`,
 	);
 }
+
+assert.ok(schemaKeys.includes("session"), "tool schema exposes session");
+assert.ok(registeredTool.parameters.properties.tasks.items.properties.session, "task schema exposes session");
 
 // captureToolCalls is reachable end to end: schema, validation, and task items.
 assert.ok(

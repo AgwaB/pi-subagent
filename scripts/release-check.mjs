@@ -76,6 +76,7 @@ if (versionView.status !== 0) {
 if (existsSync(new URL("../test", import.meta.url))) {
 	run("npm", ["run", "check:scripts"]);
 	run("npm", ["run", "check:static"]);
+	run("npm", ["run", "check:sdk-local"]);
 } else {
 	console.log(
 		"\nSkipping validation checks: test/ is not present in this checkout.",

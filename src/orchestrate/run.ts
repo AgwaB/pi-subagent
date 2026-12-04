@@ -9,6 +9,7 @@ import {
 	createAttemptId,
 	createRunId,
 	readRunRecord,
+	setRunSession,
 	updateAttemptProcess,
 	upsertRunAttempt,
 	type ProcessMetadata,
@@ -37,6 +38,9 @@ import {
 } from "../workspace/worktree.ts";
 import { writeRunLocator } from "./run-ref.ts";
 import { cleanupInactiveAttemptOwnership } from "./reconcile.ts";
+import { acquireSessionLease, claimSessionLease, releaseSessionLease, updateSessionLease, withSessionLock } from "../sessions/lease.ts";
+import { commitSessionReference, discoverSessionFile, freshSession, readSessionState, registerSessionReference, removeSessionReference, resolveContinuation, snapshotForkSession } from "../sessions/continuity.ts";
+import { assertSessionLaunch, type SessionLaunch } from "../sessions/types.ts";
 
 export const DEFAULT_PARALLEL_CONCURRENCY = 4;
 export const MAX_PARALLEL_TASKS = 12;
@@ -51,6 +55,8 @@ export interface RunSubagentTaskOptions {
 	requiresDurableWorkerBinding?: boolean;
 	/** Internal durable-worker continuation of the already-created active attempt. */
 	resumeExistingAttempt?: boolean;
+	/** Engine-owned reservation passed by a durable launcher. */
+	sessionLaunch?: SessionLaunch;
 	signal?: AbortSignal;
 	runId?: string;
 	attemptId?: string;
@@ -73,6 +79,7 @@ export interface PreparedSubagentExecution {
 	requestedAgent: string;
 	agentDefinition: AgentDefinition | undefined;
 	effectiveTools: string[] | undefined;
+	sessionLaunch: SessionLaunch;
 }
 
 export interface MultiRunOptions {
@@ -121,11 +128,64 @@ function mergeTaskInput(
 		concurrency: undefined,
 		failFast: undefined,
 		cancelSiblingsOnFailure: undefined,
-		asyncDependency: undefined,
+		asyncDependency: parent.asyncDependency,
 		runsDir: parent.runsDir,
 		correlationId: parent.correlationId,
 		parentSessionId: parent.parentSessionId,
 	};
+}
+
+export interface ParallelTaskPlan {
+	index: number;
+	taskInput: ResolveInput;
+	backend: ResolvedBackend;
+	runId: string;
+	sessionLaunch?: SessionLaunch;
+}
+
+/** Pin fork boundaries for the entire call before opening the first scheduling slot. */
+export async function prepareParallelTaskPlans(input: ResolveInput, cwd: string): Promise<ParallelTaskPlan[]> {
+	const batch = resolveBackend(input);
+	if (batch.status === "failed") throw new SubagentToolAuthorityError(batch.error);
+	const needsSession = input.tasks?.some((task) => task.session?.keep === true || task.session?.mode === "resume" || task.session?.mode === "fork");
+	const plans: ParallelTaskPlan[] = (input.tasks ?? []).map((task, index) => {
+		const taskInput = mergeTaskInput(input, task);
+		// Only the any-task retention rule is propagated; visibility keeps its precedence.
+		if (needsSession && batch.backend === "headless" && !taskInput.visible && (taskInput.backend === undefined || taskInput.backend === "auto")) taskInput.backend = "headless";
+		const resolved = resolveBackend(taskInput);
+		if (resolved.status === "failed") throw new SubagentToolAuthorityError(`parallel tasks[${index}] backend resolution failed: ${resolved.error}`);
+		return { index, taskInput, backend: resolved.backend, runId: createRunId() };
+	});
+	const snapshots = new Map<string, string>();
+	try {
+		for (const plan of plans) {
+			if (plan.taskInput.session?.mode !== "fork") continue;
+			const original = plan.taskInput.parentSessionFile;
+			const key = original === undefined ? undefined : resolve(original);
+			const snapshot = key === undefined ? undefined : snapshots.get(key);
+			const prepared = await prepareSubagentSession({
+				input: snapshot === undefined ? plan.taskInput : { ...plan.taskInput, parentSessionFile: snapshot },
+				cwd: plan.taskInput.cwd ?? cwd, backend: plan.backend, runId: plan.runId,
+			});
+			plan.sessionLaunch = prepared.sessionLaunch;
+			if (key !== undefined) {
+				plan.sessionLaunch.session.forkedFrom = key;
+				snapshots.set(key, plan.sessionLaunch.session.forkSnapshot!);
+			}
+		}
+		return plans;
+	} catch (error) {
+		await discardParallelTaskPlans(plans);
+		throw error;
+	}
+}
+
+export async function discardParallelTaskPlans(plans: ParallelTaskPlan[]): Promise<void> {
+	for (const plan of plans) {
+		if (plan.sessionLaunch === undefined) continue;
+		await discardPreparedSession(plan.sessionLaunch, plan.runId);
+		plan.sessionLaunch = undefined;
+	}
 }
 
 function workspaceMeta(workspace: ResolvedWorkspace) {
@@ -329,6 +389,72 @@ async function writeParallelErrorResult(options: {
 	return result;
 }
 
+export async function prepareSubagentSession(options: Pick<RunSubagentTaskOptions, "input" | "cwd" | "sessionLaunch"> & { backend: ResolvedBackend; runId: string }) {
+	const { input, backend, runId } = options;
+	const baseCwd = resolve(input.cwd ?? options.cwd);
+	if (options.sessionLaunch !== undefined) assertSessionLaunch(options.sessionLaunch);
+	const continuation = options.sessionLaunch === undefined ? await resolveContinuation(input, baseCwd, backend) : undefined;
+	const inherited = options.sessionLaunch?.config ?? continuation?.config;
+	const requestedAgent = inherited?.agent ?? input.agent ?? `${backend}-worker`;
+	const agentDefinition = inherited !== undefined ? inherited.agentDefinition : input.agent === undefined ? undefined : await loadAgentByName(input.agent, baseCwd, input.agentScope);
+	const effectiveTools = inherited !== undefined ? inherited.tools : resolveEffectiveTools(input, agentDefinition);
+	const sessionLaunch: SessionLaunch = options.sessionLaunch ?? {
+		session: { ...freshSession(input, runId, backend), ...continuation?.session },
+		config: inherited ?? {
+			cwd: baseCwd, agent: requestedAgent, agentDefinition,
+			model: input.model ?? agentDefinition?.model, modelSelector: input.model ?? agentDefinition?.model, thinking: input.thinking ?? agentDefinition?.thinking,
+			tools: effectiveTools, systemPrompt: input.systemPrompt, skills: input.skills,
+			extensions: input.extensions, noExtensions: input.noExtensions, speed: input.speed, sandbox: input.sandbox ?? false, profile: "fresh",
+		},
+	};
+	// Only omission inherits confinement; false/null are deliberate caller overrides.
+	if (input.sandbox !== undefined) sessionLaunch.config = { ...sessionLaunch.config, sandbox: input.sandbox };
+	const ref = { cwd: baseCwd, runId, runsDir: input.runsDir };
+	if (sessionLaunch.session.keep && sessionLaunch.session.directory !== undefined) {
+		try {
+			if (sessionLaunch.leaseToken === undefined) sessionLaunch.leaseToken = await acquireSessionLease(sessionLaunch.session.directory, ref);
+			else await claimSessionLease(sessionLaunch.session.directory, sessionLaunch.leaseToken, ref);
+			if (sessionLaunch.session.mode === "resume") {
+				const file = await discoverSessionFile(sessionLaunch.session).catch(() => undefined);
+				if (file === undefined) throw new SubagentToolAuthorityError("resume source session disappeared before its lease was acquired.");
+				sessionLaunch.session.file = file;
+				// A worker may have flushed Pi's transcript before finalizing run.json.
+				const state = await readSessionState(file);
+				sessionLaunch.config = { ...sessionLaunch.config, model: state.model ?? sessionLaunch.config.model };
+				sessionLaunch.config.thinking ??= state.thinking;
+			}
+			if (sessionLaunch.session.mode === "fork" && sessionLaunch.session.forkSnapshot === undefined) {
+				const parent = await snapshotForkSession(sessionLaunch.session);
+				const model = input.parentModel ?? parent.model;
+				if (model === undefined) throw new SubagentToolAuthorityError("fork parent model is unavailable in the request-time snapshot.");
+				sessionLaunch.config.model = model;
+				sessionLaunch.config.thinking = input.parentThinking ?? parent.thinking;
+			}
+			await registerSessionReference(sessionLaunch.session, ref);
+		}
+		catch (error) {
+			if (sessionLaunch.leaseToken !== undefined) await discardPreparedSession(sessionLaunch, runId).catch(() => undefined);
+			if (options.sessionLaunch !== undefined || (input.session?.mode ?? "fresh") !== "fresh" || input.session?.keep !== undefined) throw error;
+			// Ordinary out-of-process runs must not depend on session-store availability.
+			sessionLaunch.session = { mode: "fresh", keep: false, reason: "session_store_error" };
+			delete sessionLaunch.leaseToken;
+		}
+	}
+	return { baseCwd, requestedAgent, agentDefinition, effectiveTools, sessionLaunch };
+}
+
+export async function releasePreparedSession(launch: SessionLaunch): Promise<void> {
+	if (launch.session.directory !== undefined && launch.leaseToken !== undefined)
+		await releaseSessionLease(launch.session.directory, launch.leaseToken);
+}
+
+/** Roll back provisional references as well as ownership on every pre-launch exit. */
+export async function discardPreparedSession(launch: SessionLaunch, runId: string): Promise<void> {
+	await releasePreparedSession(launch);
+	if (launch.session.directory !== undefined)
+		await withSessionLock(launch.session.directory, () => removeSessionReference(launch.session, runId));
+}
+
 export async function prepareSubagentExecution(
 	options: RunSubagentTaskOptions,
 ): Promise<PreparedSubagentExecution> {
@@ -347,15 +473,9 @@ export async function prepareSubagentExecution(
 		);
 	const runId = options.runId ?? createRunId();
 	const attemptId = options.attemptId ?? createAttemptId();
-	const baseCwd = resolve(input.cwd ?? options.cwd);
-	const requestedAgent = input.agent ?? `${backend}-worker`;
-	const agentDefinition =
-		input.agent === undefined
-			? undefined
-			: await loadAgentByName(input.agent, baseCwd, input.agentScope);
-	const effectiveTools = resolveEffectiveTools(input, agentDefinition);
 	if (input.task === undefined)
 		throw new Error(`${backend} execution requires agent/task input.`);
+	const { baseCwd, requestedAgent, agentDefinition, effectiveTools, sessionLaunch } = await prepareSubagentSession({ ...options, input, backend, runId });
 	const preparedInput: ResolveInput & { task: string } = Object.freeze({
 		...input,
 		task: input.task,
@@ -365,7 +485,7 @@ export async function prepareSubagentExecution(
 		input,
 		taskIndex: options.taskIndex,
 		runId,
-	});
+	}).catch(async (error) => { await discardPreparedSession(sessionLaunch, runId); throw error; });
 	const workspaceResult = workspaceMeta(workspace);
 	try {
 		const existingRecord = await readRunRecord({
@@ -422,6 +542,7 @@ export async function prepareSubagentExecution(
 			);
 	} catch (error) {
 		await discardPreparedWorkspace(workspace).catch(() => undefined);
+		await discardPreparedSession(sessionLaunch, runId);
 		throw error;
 	}
 	return {
@@ -437,6 +558,7 @@ export async function prepareSubagentExecution(
 		requestedAgent,
 		agentDefinition,
 		effectiveTools,
+		sessionLaunch,
 	};
 }
 
@@ -444,7 +566,8 @@ export async function discardSubagentExecution(
 	prepared: PreparedSubagentExecution,
 ): Promise<void> {
 	if (prepared.ownership.state !== "prepared") return;
-	await discardPreparedWorkspace(prepared.workspace);
+	try { await discardPreparedWorkspace(prepared.workspace); }
+	finally { await discardPreparedSession(prepared.sessionLaunch, prepared.runId); }
 	prepared.ownership.state = "finalized";
 	prepared.ownership.cleanupStatus =
 		prepared.workspace.mode === "worktree" ? "removed" : "not-needed";
@@ -508,7 +631,7 @@ async function writeOwnedExecutionFailure(
 			...prepared.workspaceResult,
 			worktreeCleanupStatus: cleanupStatus,
 		},
-		sandbox: { enabled: Boolean(input.sandbox) },
+		sandbox: { enabled: Boolean(prepared.sessionLaunch.config.sandbox) },
 		exitCode: null,
 		signal: status === "cancelled" ? "SIGTERM" : null,
 		artifacts: [stderr, output],
@@ -576,6 +699,7 @@ export async function runPreparedSubagentExecution(
 		agentDefinition,
 		effectiveTools,
 		durableWorkerBinding,
+		sessionLaunch,
 	} = prepared;
 	const startedAt = new Date();
 	const runRef = { cwd: baseCwd, runId, runsDir: input.runsDir };
@@ -588,9 +712,11 @@ export async function runPreparedSubagentExecution(
 		dependency: input.asyncDependency ?? null,
 		correlationId: input.correlationId,
 		parentSessionId: input.parentSessionId,
-		agent: input.agent,
-		model: input.model ?? agentDefinition?.model,
-		thinking: input.thinking ?? agentDefinition?.thinking,
+		session: sessionLaunch.session,
+		sessionConfig: sessionLaunch.config,
+		agent: sessionLaunch.config.agent,
+		model: sessionLaunch.config.model,
+		thinking: sessionLaunch.config.thinking,
 		speed: input.speed,
 		attempts: [],
 	});
@@ -623,12 +749,13 @@ export async function runPreparedSubagentExecution(
 	prepared.ownership.state = "execution-owned";
 	await writeRunLocator({
 		...runRef,
+		session: sessionLaunch.session,
 		parentSessionId: input.parentSessionId,
 		correlationId: input.correlationId,
 	}).catch(() => undefined);
-	await recordAttemptTask(runRef, attemptId, input.task);
-
 	try {
+		await commitSessionReference(sessionLaunch.session, runRef);
+		await recordAttemptTask(runRef, attemptId, input.task);
 		const cwd = workspace.cwd;
 
 		await appendRunEvent(
@@ -642,6 +769,8 @@ export async function runPreparedSubagentExecution(
 		);
 
 		const onProcessStart = async (process: ProcessMetadata) => {
+			if (sessionLaunch.session.directory !== undefined && sessionLaunch.leaseToken !== undefined)
+				await updateSessionLease(sessionLaunch.session.directory, sessionLaunch.leaseToken, process);
 			const beforeUpdate = await readRunRecord(runRef);
 			const existingProcess = beforeUpdate?.attempts.find(
 				(attempt) => attempt.attemptId === attemptId,
@@ -684,6 +813,8 @@ export async function runPreparedSubagentExecution(
 			);
 		};
 		const onTmuxStart = async (tmux: ResultTmuxMetadata) => {
+			if (sessionLaunch.session.directory !== undefined && sessionLaunch.leaseToken !== undefined)
+				await updateSessionLease(sessionLaunch.session.directory, sessionLaunch.leaseToken, undefined, tmux);
 			const updated = await upsertRunAttempt({
 				...runRef,
 				attemptId,
@@ -711,6 +842,9 @@ export async function runPreparedSubagentExecution(
 		};
 
 		const childEnv = { ...process.env };
+		delete childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID;
+		if (sessionLaunch.config.forkParentSessionId !== undefined)
+			childEnv.PI_SUBAGENT_FORK_PARENT_SESSION_ID = sessionLaunch.config.forkParentSessionId;
 		delete childEnv.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON;
 		if (durableWorkerBinding !== undefined)
 			childEnv.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON = durableWorkerBinding;
@@ -719,12 +853,13 @@ export async function runPreparedSubagentExecution(
 			artifactCwd: baseCwd,
 			signal: options.signal,
 			timeoutMs: input.timeoutMs,
-			sandbox: input.sandbox,
+			sandbox: sessionLaunch.config.sandbox,
 			runId,
 			attemptId,
 			runsDir: input.runsDir,
 			correlationId: input.correlationId,
 			parentSessionId: input.parentSessionId,
+			sessionId: input.sessionId,
 			workspace: workspaceResult,
 			onProcessStart,
 			onTmuxStart,
@@ -740,15 +875,15 @@ export async function runPreparedSubagentExecution(
 			roleContext: input.roleContext,
 			agentScope: input.agentScope,
 			confirmProjectAgents: input.confirmProjectAgents,
-			model: input.model,
-			thinking: input.thinking,
-			speed: input.speed,
+			model: sessionLaunch.config.model,
+			thinking: sessionLaunch.config.thinking,
+			speed: sessionLaunch.config.speed,
 			tools: effectiveTools,
-			systemPrompt: input.systemPrompt,
-			skills: input.skills,
-			extensions: input.extensions,
-			noExtensions: input.noExtensions,
-			sessionId: input.sessionId,
+			systemPrompt: sessionLaunch.config.systemPrompt,
+			skills: sessionLaunch.config.skills,
+			extensions: sessionLaunch.config.extensions,
+			noExtensions: sessionLaunch.config.noExtensions,
+			sessionLaunch,
 			agentDefinition,
 		};
 		let result: ResultEnvelope =
@@ -757,6 +892,16 @@ export async function runPreparedSubagentExecution(
 				: backend === "inline"
 					? await runInlineModel(modelOptions)
 					: await runHeadlessModel(modelOptions);
+		const sessionFile = await discoverSessionFile(sessionLaunch.session).catch(() => undefined);
+		if (sessionFile !== undefined) {
+			sessionLaunch.session.file = sessionFile;
+			const state = await readSessionState(sessionFile);
+			// Pin ambient defaults once Pi has resolved them; subsequent resume must not drift.
+			sessionLaunch.config.model = state.model ?? sessionLaunch.config.model;
+			sessionLaunch.config.thinking ??= state.thinking;
+			// Unspecified tools must stay unspecified so Pi restores its own transcript loadout.
+		}
+		await setRunSession(runRef, sessionLaunch.session, sessionLaunch.config);
 		result = await finalizeWorktreeResult(workspace, result, input.runsDir);
 		prepared.ownership.state = "finalized";
 		const terminalCleanupStatus = result.workspace.worktreeCleanupStatus;
@@ -811,6 +956,8 @@ export async function runPreparedSubagentExecution(
 		// The owning entry point commits the fallback result after this method
 		// releases model/workspace control.
 		throw error;
+	} finally {
+		await releasePreparedSession(sessionLaunch);
 	}
 }
 
@@ -854,6 +1001,7 @@ export async function runParallelSubagentTasks(
 
 	const tasks = input.tasks;
 	const runCwd = resolve(input.cwd ?? cwd);
+	const plans = await prepareParallelTaskPlans(input, cwd);
 	const concurrency = Math.min(parallelConcurrency(input), tasks.length);
 	const resultSlots: Array<ResultEnvelope | undefined> = new Array(tasks.length);
 	const failFast =
@@ -897,8 +1045,8 @@ export async function runParallelSubagentTasks(
 			nextIndex += 1;
 			if (index >= tasks.length) return;
 			startedCount += 1;
-			const taskInput = mergeTaskInput(input, tasks[index]!);
-			const runId = createRunId();
+			const plan = plans[index]!;
+			const { taskInput, runId } = plan;
 			const attemptId = createAttemptId();
 			if (parentIsAborted()) {
 				stopScheduling = true;
@@ -925,13 +1073,19 @@ export async function runParallelSubagentTasks(
 					runId,
 					attemptId,
 					taskIndex: index,
+					sessionLaunch: plan.sessionLaunch,
 				});
+				plan.sessionLaunch = undefined;
 				resultSlots[index] = result;
 				const parentCancelled =
 					parentIsAborted() &&
 					(result.status === "cancelled" || result.failureKind === "abort");
 				if (result.status !== "completed" && !parentCancelled) triggerFailFast();
 			} catch (error) {
+				if (plan.sessionLaunch !== undefined) {
+					await discardPreparedSession(plan.sessionLaunch, runId);
+					plan.sessionLaunch = undefined;
+				}
 				if (parentIsAborted()) throw error;
 				const siblingAbort =
 					controller?.signal.aborted === true &&
@@ -962,6 +1116,7 @@ export async function runParallelSubagentTasks(
 		if (rejected !== undefined) throw rejected.reason;
 	} finally {
 		if (signal !== undefined) signal.removeEventListener("abort", onParentAbort);
+		await discardParallelTaskPlans(plans);
 	}
 
 	const results = resultSlots.filter(

@@ -10,6 +10,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkOfflineSdkFence } from "../support/offline-sdk-fence.mjs";
+
+if (await checkOfflineSdkFence("check-inline-extension-providers")) process.exit(0);
 
 if (process.argv[2] === "--case") {
 	const { getSubagentLogs, runSubagent } = await import("../../api.mjs");
@@ -130,6 +133,8 @@ function runCase(options, piAgentDir) {
 		TMPDIR: process.env.TMPDIR ?? tmpdir(),
 		PI_CODING_AGENT_DIR: piAgentDir,
 		PI_SUBAGENT_RUN_INDEX_DIR: join(scratch, "run-index"),
+		PI_SUBAGENT_SESSION_ROOT: join(scratch, "sessions"),
+		PI_SUBAGENT_OFFLINE_CHECK: process.env.PI_SUBAGENT_OFFLINE_CHECK,
 	};
 	return new Promise((resolve, reject) => {
 		const child = spawn(

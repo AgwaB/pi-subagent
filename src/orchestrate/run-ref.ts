@@ -1,6 +1,7 @@
-import type { Dirent } from "node:fs";
+import type { Dir, Dirent } from "node:fs";
 import {
 	mkdir,
+	opendir,
 	readdir,
 	readFile,
 	rename,
@@ -12,12 +13,18 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { mapWithConcurrency } from "../core/concurrency.ts";
 import { statsFingerprint } from "../core/file-fingerprint.ts";
+import { readRunRecord, withRunRecordLock, type RunRecord } from "../artifacts/registry.ts";
+import { removeSessionReference } from "../sessions/continuity.ts";
+import { isFullyTerminalRunRecord } from "../artifacts/terminal.ts";
+import { assertSessionLockHeld, isSessionDirectoryInRoot, sessionIsLeased, withSessionLock } from "../sessions/lease.ts";
+import type { RunSessionMetadata } from "../sessions/types.ts";
 
 const DEFAULT_RUNS_DIR = ".pi/agent/runs";
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const RUN_LOCATOR_SCHEMA_VERSION = 1 as const;
 
 export interface RunRefLocator {
+	session?: RunSessionMetadata;
 	schemaVersion: typeof RUN_LOCATOR_SCHEMA_VERSION;
 	runId: string;
 	cwd: string;
@@ -34,6 +41,7 @@ export interface LocatableRunRef {
 }
 
 export interface WriteRunLocatorOptions extends LocatableRunRef {
+	session?: RunSessionMetadata;
 	cwd: string;
 	parentSessionId?: string;
 	correlationId?: string;
@@ -127,8 +135,36 @@ async function pruneLocator(path: string): Promise<boolean> {
 	}
 }
 
-export async function removeRunLocator(runId: string): Promise<boolean> {
-	return await pruneLocator(runLocatorPath(runId));
+function terminalOrMissing(record: RunRecord | null, runId: string): boolean {
+	try { return record === null || isFullyTerminalRunRecord(record, runId); }
+	catch { return false; }
+}
+
+export async function removeRunLocator(runId: string, options: { cleanupSession?: boolean; expectedMtimeMs?: number; onWarning?: (message: string) => void } = {}): Promise<boolean> {
+	const path = runLocatorPath(runId);
+	const removeLocator = async () => {
+		if (options.expectedMtimeMs !== undefined && (await stat(path).catch(() => null))?.mtimeMs !== options.expectedMtimeMs) return false;
+		return await pruneLocator(path);
+	};
+	if (options.cleanupSession === false) return await removeLocator();
+	const locator = await readRunLocator(runId);
+	if (locator === null) return await removeLocator();
+	const observed = await readRunRecord(locator).catch(() => undefined);
+	if (observed === undefined || !terminalOrMissing(observed, runId)) return false;
+	const recordedSession = observed?.session ?? locator.session;
+	const foreign = recordedSession?.directory !== undefined && !isSessionDirectoryInRoot(recordedSession.directory);
+	if (foreign) options.onWarning?.(`Skipping session cleanup for ${runId}: recorded directory is outside the current session root.`);
+	const session = foreign ? undefined : recordedSession;
+	const remove = async (current: RunRecord | null) => {
+		if (!terminalOrMissing(current, runId) || current?.session?.directory !== observed?.session?.directory) return false;
+		if (session?.directory !== undefined && await sessionIsLeased(session.directory)) return false;
+		if (options.expectedMtimeMs !== undefined && (await stat(path).catch(() => null))?.mtimeMs !== options.expectedMtimeMs) return false;
+		if (!await removeSessionReference(session, runId)) return false;
+		if (session?.directory !== undefined) await assertSessionLockHeld(session.directory);
+		return await removeLocator();
+	};
+	const locked = async () => observed === null ? await remove(null) : await withRunRecordLock(locator, remove);
+	return session?.directory === undefined ? await locked() : await withSessionLock(session.directory, locked);
 }
 
 function isRunRefLocator(value: unknown): value is RunRefLocator {
@@ -157,34 +193,88 @@ async function localRunDirExists(
  * Stale locators were previously pruned only when the run panel listed the
  * index, so a machine that never opened the panel accumulated tens of
  * thousands of entries. Writing a locator now also sweeps the index once per
- * process, in the background, with a bounded number of deletions so the
+ * process, in the background, with bounded examinations and deletions so the
  * launch path never waits on it.
  */
 const LOCATOR_SWEEP_MAX_DELETES = 500;
 let locatorSweepStarted = false;
 let locatorSweepPromise: Promise<number> | undefined;
+// Retain each directory cursor: skipped/non-deletable prefixes must not starve later entries.
+const locatorSweepCursors = new Map<string, Dir>();
+let locatorSweepTail: Promise<unknown> = Promise.resolve();
+process.once("exit", () => {
+	for (const cursor of locatorSweepCursors.values()) {
+		try { cursor.closeSync(); } catch { /* Already closed or removed. */ }
+	}
+});
 
-export async function pruneStaleRunLocators(
-	options: { maxDeletes?: number; now?: number } = {},
+export function pruneStaleRunLocators(
+	options: { maxDeletes?: number; maxEntries?: number; now?: number } = {},
+): Promise<number> {
+	const sweep = locatorSweepTail.then(() => sweepStaleRunLocators(options));
+	locatorSweepTail = sweep.catch(() => undefined);
+	return sweep;
+}
+
+async function sweepStaleRunLocators(
+	options: { maxDeletes?: number; maxEntries?: number; now?: number } = {},
 ): Promise<number> {
 	const maxDeletes = options.maxDeletes ?? LOCATOR_SWEEP_MAX_DELETES;
 	const now = options.now ?? Date.now();
 	const indexDir = runIndexDir();
-	const entries = await readdir(indexDir, { withFileTypes: true }).catch(
-		() => [],
-	);
+	const cursorPath = join(indexDir, ".sweep-cursor");
+	let entries = locatorSweepCursors.get(indexDir);
+	if (entries === undefined) {
+		entries = await opendir(indexDir).catch(() => undefined);
+		if (entries === undefined) return 0;
+		// Across processes, replay names only to restore the cursor; no stat/run reads.
+		// If its entry disappeared, wrap rather than stranding the sweep.
+		const previous = await readFile(cursorPath, "utf8").catch(() => undefined);
+		if (previous !== undefined) {
+			let found = false;
+			for (let entry = await entries.read(); entry !== null; entry = await entries.read()) {
+				if (entry.name === previous) { found = true; break; }
+			}
+			if (!found) {
+				await entries.close();
+				entries = await opendir(indexDir);
+			}
+		}
+		locatorSweepCursors.set(indexDir, entries);
+	}
+	const maxEntries = options.maxEntries ?? LOCATOR_SWEEP_MAX_DELETES;
+	let examined = 0;
 	let pruned = 0;
-	for (const entry of entries) {
-		if (pruned >= maxDeletes) break;
+	let lastExamined: string | undefined;
+	while (pruned < maxDeletes && examined < maxEntries) {
+		const entry = await entries.read();
+		if (entry === null) {
+			await entries.close();
+			locatorSweepCursors.delete(indexDir);
+			await unlink(cursorPath).catch(() => undefined);
+			break;
+		}
+		examined += 1;
+		lastExamined = entry.name;
 		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
 		const path = join(indexDir, entry.name);
 		try {
 			const info = await stat(path);
-			if (olderThanPruneThreshold(info.mtimeMs, now) && (await pruneLocator(path)))
-				pruned += 1;
+			if (!olderThanPruneThreshold(info.mtimeMs, now)) continue;
+			const runId = entry.name.slice(0, -".json".length);
+			const locator = await readRunLocator(runId);
+			const record = locator === null ? undefined : await readRunRecord(locator).catch(() => undefined);
+			// Expired locators are only an index: unreadable/non-terminal runs keep all session files.
+			const cleanupSession = record !== undefined && terminalOrMissing(record, runId);
+			if (await removeRunLocator(runId, { cleanupSession, expectedMtimeMs: info.mtimeMs })) pruned += 1;
 		} catch {
 			// A concurrently removed entry is not an error.
 		}
+	}
+	if (locatorSweepCursors.has(indexDir) && lastExamined !== undefined) {
+		const temp = `${cursorPath}.${process.pid}.tmp`;
+		await writeFile(temp, lastExamined);
+		await rename(temp, cursorPath);
 	}
 	return pruned;
 }
@@ -221,6 +311,7 @@ export async function writeRunLocator(
 	const locator: RunRefLocator = {
 		schemaVersion: RUN_LOCATOR_SCHEMA_VERSION,
 		runId: options.runId,
+		...(options.session === undefined ? {} : { session: options.session }),
 		cwd,
 		...(options.runsDir === undefined ? {} : { runsDir: options.runsDir }),
 		...(options.parentSessionId === undefined

@@ -80,6 +80,7 @@ const argvWithoutSession = buildPiArgv({
 	agent: "argv-worker",
 	task: "inspect argv",
 	sessionId: undefined,
+	session: { keep: false },
 });
 assert.equal(argvWithoutSession.includes("--no-session"), true);
 assert.equal(argvWithoutSession.includes("--session-id"), false);
@@ -199,6 +200,7 @@ process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "ass
 	assert.deepEqual(result.metadata.session, {
 		id: "abc-123",
 		requested: true,
+		// Legacy metadata is the historical pre-launch cwd-folder lookup, not engine discovery.
 		disposition: "created",
 	});
 
@@ -232,10 +234,9 @@ process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "ass
 		captureToolCalls: true,
 	});
 	assert.equal(captured.status, "completed");
-	assert.deepEqual(captured.metadata.session, {
-		requested: false,
-		disposition: "ephemeral",
-	});
+	assert.equal(captured.metadata.session.keep, true, "headless sessions are retained by default");
+	assert.equal(captured.metadata.session.requested, true);
+	assert.equal(captured.metadata.session.disposition, "unavailable", "the streaming fixture does not write a session");
 	const callsText = await readFile(
 		join(cwd, artifactByType(captured, "tool-calls").path),
 		"utf8",

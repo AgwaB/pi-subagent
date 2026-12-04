@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { assertSessionLaunch, type SessionLaunch } from "./sessions/types.ts";
 
 /**
  * Durable worker launch payload (`worker.json`).
@@ -32,6 +33,7 @@ export interface DurableWorkerTextRef {
 }
 
 export interface DurableWorkerPayload {
+	sessionLaunch?: SessionLaunch;
 	input: object;
 	cwd: string;
 	backend: string;
@@ -103,7 +105,22 @@ export async function writeDurableWorkerPayload(
 		} satisfies DurableWorkerTextRef;
 		sidecars.push(sidecarPath);
 	}
-	const text = `${JSON.stringify({ ...rest, input: persisted }, null, 2)}\n`;
+	let sessionLaunch = rest.sessionLaunch;
+	if (sessionLaunch?.config.systemPrompt !== undefined) {
+		const bytes = Buffer.from(sessionLaunch.config.systemPrompt, "utf8");
+		const ref: DurableWorkerTextRef = { path: DURABLE_WORKER_SYSTEM_PROMPT_FILE, bytes: bytes.length, sha256: sha256(bytes) };
+		if (persisted.systemPromptRef !== undefined && JSON.stringify(persisted.systemPromptRef) !== JSON.stringify(ref))
+			throw new Error("durable worker launch and input system prompts disagree");
+		if (persisted.systemPromptRef === undefined) {
+			const path = join(attemptDir, ref.path);
+			await writeFile(path, bytes);
+			sidecars.push(path);
+		}
+		const config = { ...sessionLaunch.config, systemPromptRef: ref };
+		delete config.systemPrompt;
+		sessionLaunch = { ...sessionLaunch, config };
+	}
+	const text = `${JSON.stringify({ ...rest, ...(sessionLaunch === undefined ? {} : { sessionLaunch }), input: persisted }, null, 2)}\n`;
 	await writeFile(payloadPath, text);
 	return { text, bytes: Buffer.byteLength(text, "utf8"), sidecars };
 }
@@ -150,6 +167,7 @@ export function assertDurableWorkerPayloadShape(
 			throw new Error(`durable worker payload ${field} must be a non-empty string`);
 	}
 	if (!isRecord(payload.input)) throw new Error("durable worker payload input must be an object");
+	if (payload.sessionLaunch !== undefined) assertSessionLaunch(payload.sessionLaunch);
 	const { cwd, runId, attemptId, backend, startedAt } = payload as unknown as DurableWorkerPayload;
 	if (!SAFE_ID.test(runId)) throw new Error(`durable worker payload runId ${JSON.stringify(runId)} is not a safe id`);
 	if (!SAFE_ID.test(attemptId))
@@ -164,17 +182,18 @@ export async function resolveDurableWorkerPayload<T extends { input?: unknown }>
 	payload: T,
 	payloadPath: string,
 ): Promise<T> {
+	if ("sessionLaunch" in payload && payload.sessionLaunch !== undefined) assertSessionLaunch(payload.sessionLaunch);
 	if (!isRecord(payload.input)) return payload;
 	const attemptDir = dirname(payloadPath);
 	const input: Record<string, unknown> = { ...payload.input };
-	for (const { field, ref } of SIDECAR_FIELDS) {
-		if (!(ref in input)) continue;
-		if (field in input) {
+	async function restore(container: Record<string, unknown>, field: string, ref: string): Promise<void> {
+		if (!(ref in container)) return;
+		if (field in container) {
 			throw new Error(
 				`durable worker payload declares both ${field} and ${ref}; refusing ambiguous launch input`,
 			);
 		}
-		const textRef = requireTextRef(input[ref], ref);
+		const textRef = requireTextRef(container[ref], ref);
 		const bytes = await readFile(join(attemptDir, textRef.path));
 		if (bytes.byteLength !== textRef.bytes) {
 			throw new Error(
@@ -184,8 +203,17 @@ export async function resolveDurableWorkerPayload<T extends { input?: unknown }>
 		if (sha256(bytes) !== textRef.sha256) {
 			throw new Error(`durable worker payload ${ref} digest mismatch for ${textRef.path}`);
 		}
-		input[field] = bytes.toString("utf8");
-		delete input[ref];
+		container[field] = bytes.toString("utf8");
+		delete container[ref];
 	}
-	return { ...payload, input };
+	for (const { field, ref } of SIDECAR_FIELDS) await restore(input, field, ref);
+	let sessionLaunch = "sessionLaunch" in payload ? payload.sessionLaunch : undefined;
+	if (sessionLaunch !== undefined) {
+		assertSessionLaunch(sessionLaunch);
+		const config: Record<string, unknown> = { ...sessionLaunch.config };
+		await restore(config, "systemPrompt", "systemPromptRef");
+		sessionLaunch = { ...sessionLaunch, config };
+		assertSessionLaunch(sessionLaunch);
+	}
+	return { ...payload, input, ...(sessionLaunch === undefined ? {} : { sessionLaunch }) };
 }

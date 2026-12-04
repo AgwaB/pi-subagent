@@ -285,6 +285,9 @@ async function importFromPackageRoot(
 
 async function importPiSdk(): Promise<SdkImportResult> {
 	if (sdkImporterForTests !== undefined) return await sdkImporterForTests();
+	// Fail closed in the offline static harness, including detached workers.
+	if (process.env.PI_SUBAGENT_OFFLINE_CHECK === "1")
+		throw new Error("offline check refuses the real inline Pi SDK; inject a fake SDK");
 	try {
 		const require = createRequire(import.meta.url);
 		const packageJson = require.resolve(
@@ -771,6 +774,7 @@ export async function runInlineModel(
 		metadata: {
 			contextLengthExceeded: detectContextLengthExceeded({ stderrText }),
 			...assistantMetadata,
+			session: { mode: "fresh", keep: false, requested: false, disposition: "ephemeral" },
 			...(status !== "completed" && outputText.length > 0 ? { outputPartial: true } : {}),
 		},
 	});

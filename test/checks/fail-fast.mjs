@@ -13,6 +13,9 @@ import { join } from "node:path";
 import { runParallelSubagentTasks } from "../../src/orchestrate/run.ts";
 import { startAsyncParallelSubagentRuns } from "../../src/orchestrate/async.ts";
 import { waitForRun } from "../../src/orchestrate/status.ts";
+import { getSubagentLogs } from "../../src/api.ts";
+
+assert.equal(process.env.PI_SUBAGENT_OFFLINE_CHECK, "1", "individual fail-fast checks must be fenced");
 
 async function makeCwd() {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-fail-fast-"));
@@ -195,15 +198,18 @@ try {
 	// deleting their workspace, or the recursive delete races their writes
 	// (ENOTEMPTY).
 	await Promise.all(
-		(partialError.startedResults ?? []).map((result) =>
-			waitForRun({
+		(partialError.startedResults ?? []).map(async (result) => {
+			const waited = await waitForRun({
 				cwd: asyncCwd,
 				runId: result.runId,
 				attemptId: result.attemptId,
 				timeoutMs: 30_000,
 				pollIntervalMs: 100,
-			}),
-		),
+			});
+			assert.equal(waited.snapshot.status, "failed");
+			const logs = await getSubagentLogs({ cwd: asyncCwd, runId: result.runId });
+			assert.match(logs.logText.stderr, /offline check refuses the real inline Pi SDK/);
+		}),
 	);
 	await rm(asyncCwd, {
 		recursive: true,

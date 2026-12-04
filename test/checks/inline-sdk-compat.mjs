@@ -4,6 +4,9 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runSubagent } from "../../api.mjs";
+import { checkOfflineSdkFence } from "../support/offline-sdk-fence.mjs";
+
+if (await checkOfflineSdkFence("check-inline-sdk-compat")) process.exit(0);
 
 const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-inline-sdk-"));
 

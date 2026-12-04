@@ -28,6 +28,8 @@ import {
 	type WorkspaceInput,
 } from "./constants.ts";
 import { assertDurableLaunchBarrierAnyDescriptor } from "../durable-launch-barrier.ts";
+import { SESSION_MODES, type SessionInput } from "../sessions/types.ts";
+import { resolveWorktreeIntent } from "../workspace/intent.ts";
 
 export type ResolveValidationResult =
 	| { ok: true; input: ResolveInput }
@@ -98,6 +100,53 @@ function validateSessionId(
 		);
 	}
 	return sessionId;
+}
+
+function validateSession(
+	value: unknown,
+	fieldName: string,
+	backend: ResolvedBackend | undefined,
+): SessionInput | ResolveValidationResult {
+	if (!isRecord(value)) return failure(`${fieldName} must be an object.`, backend);
+	const unknown = Object.keys(value).filter((key) => !["mode", "runId", "keep"].includes(key));
+	if (unknown.length > 0) return failure(`unsupported ${fieldName} option(s): ${unknown.join(", ")}.`, backend);
+	const session: SessionInput = {};
+	if (value.mode !== undefined) {
+		if (typeof value.mode !== "string" || !(SESSION_MODES as readonly string[]).includes(value.mode))
+			return failure(`${fieldName}.mode must be fresh, resume, or fork.`, backend);
+		session.mode = value.mode as SessionInput["mode"];
+	}
+	if (value.keep !== undefined) {
+		if (typeof value.keep !== "boolean") return failure(`${fieldName}.keep must be a boolean.`, backend);
+		session.keep = value.keep;
+	}
+	if (value.runId !== undefined) {
+		const runId = validateSessionId(value.runId, `${fieldName}.runId`, backend);
+		if (typeof runId !== "string") return runId;
+		if (runId === "." || runId === "..") return failure(`${fieldName}.runId is not a safe run id.`, backend);
+		session.runId = runId;
+	}
+	const mode = session.mode ?? "fresh";
+	if (mode === "resume" && session.runId === undefined) return failure(`${fieldName}.runId is required for resume.`, backend);
+	if (mode !== "resume" && session.runId !== undefined) return failure(`${fieldName}.runId is only supported for resume.`, backend);
+	if (mode !== "fresh" && session.keep === false) return failure(`${fieldName}.keep:false is only supported for fresh sessions.`, backend);
+	return session;
+}
+
+function validateSessionCombinations(input: ResolveInput, field: string, backend: ResolvedBackend | undefined): ResolveValidationResult | undefined {
+	const mode = input.session?.mode ?? "fresh";
+	if (input.session !== undefined && input.sessionId !== undefined)
+		return failure(`${field}: session and the internal sessionId cannot be combined.`, backend);
+	if (input.backend === "inline" && (mode !== "fresh" || input.session?.keep === true))
+		return failure(`${field}: ${mode === "fresh" ? "keep:true" : mode} is not supported by the inline backend.`, backend);
+	if (mode === "fresh") return undefined;
+	if (resolveWorktreeIntent(input) === "worktree") return failure(`${field}: ${mode} is not supported with worktree execution.`, backend);
+	if (mode === "fork") {
+		const overrides = ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "toolResultBudget"] as const;
+		const specified = overrides.filter((key) => input[key] !== undefined);
+		if (specified.length > 0) return failure(`${field}: cache-sharing fork does not allow overrides: ${specified.join(", ")}. Use roleContext for task-local instructions.`, backend);
+	}
+	return undefined;
 }
 
 function validateBoolean(
@@ -357,6 +406,12 @@ function validateTaskItem(
 		const model = validateString(value.model, `${fieldName}.model`, backend);
 		if (typeof model !== "string") return model;
 		task.model = model;
+	}
+
+	if (value.session !== undefined) {
+		const session = validateSession(value.session, `${fieldName}.session`, backend);
+		if ("ok" in session) return session;
+		task.session = session;
 	}
 
 	if (value.sessionId !== undefined) {
@@ -692,6 +747,19 @@ export function validateResolveInput(
 		input.correlationId = correlationId;
 	}
 
+	if (raw.session !== undefined) {
+		if (raw.tasks !== undefined || raw.mode === "parallel") return failure("top-level session is not supported with parallel tasks; set tasks[i].session instead.", backendForKnownFailure);
+		const session = validateSession(raw.session, "session", backendForKnownFailure);
+		if ("ok" in session) return session;
+		input.session = session;
+	}
+
+	if (raw.parentSessionFile !== undefined) {
+		const file = validateString(raw.parentSessionFile, "parentSessionFile", backendForKnownFailure);
+		if (typeof file !== "string") return file;
+		input.parentSessionFile = file;
+	}
+
 	if (raw.sessionId !== undefined) {
 		if (raw.tasks !== undefined || raw.mode === "parallel") {
 			return failure(
@@ -867,6 +935,13 @@ export function validateResolveInput(
 			"inline backend cannot provide a per-subagent OS sandbox; choose headless, tmux, or auto.",
 			"inline",
 		);
+	}
+
+	const sessionFailure = validateSessionCombinations(input, "session", backendForKnownFailure);
+	if (sessionFailure !== undefined) return sessionFailure;
+	for (const [index, task] of (input.tasks ?? []).entries()) {
+		const taskFailure = validateSessionCombinations({ ...input, ...task, tasks: undefined }, `tasks[${index}].session`, backendForKnownFailure);
+		if (taskFailure !== undefined) return taskFailure;
 	}
 
 	return { ok: true, input };

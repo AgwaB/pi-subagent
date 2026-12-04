@@ -64,6 +64,7 @@ assert.equal(argv("fast").at(-1).includes("Task"), true, "the prompt stays last"
 // Backend: inline children never get session_start, so extensions cannot act on the flag.
 // auto picks headless when a speed is set; an explicit inline request is refused.
 assert.deepEqual(resolveBackend({ task: "t" }), { backend: "inline", status: "completed" });
+assert.deepEqual(resolveBackend({ task: "t", session: { keep: false } }), { backend: "inline", status: "completed" });
 assert.deepEqual(resolveBackend({ task: "t", speed: "fast" }), {
 	backend: "headless",
 	status: "completed",

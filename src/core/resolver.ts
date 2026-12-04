@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { ResolveOutput, ResolvedBackend } from "./constants.ts";
 import { validateResolveInput } from "./validation.ts";
 import { resolveWorktreeIntent } from "../workspace/intent.ts";
+import { readPreferences } from "../preferences.ts";
 
 function completed(backend: ResolvedBackend): ResolveOutput {
   return { backend, status: "completed" };
@@ -53,5 +54,8 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
   if (input.sandbox) return completed("headless");
   if (speed !== undefined) return completed("headless");
   if (isolation !== undefined) return completed("headless");
-  return completed("inline");
+  // Omitted keep is best-effort retention; only an explicit session need forces a child process.
+  const needsSession = (session: typeof input.session) => session?.keep === true || session?.mode === "resume" || session?.mode === "fork";
+  if (needsSession(input.session) || input.tasks?.some((task) => needsSession(task.session))) return completed("headless");
+  return completed(readPreferences().defaultBackend ?? "inline");
 }

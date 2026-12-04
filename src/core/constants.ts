@@ -1,3 +1,4 @@
+import type { SessionInput } from "../sessions/types.ts";
 import type {
 	DurableLaunchBarrierDescriptor,
 	DurableLaunchBarrierV2Descriptor,
@@ -150,6 +151,8 @@ export interface SubagentTaskInput {
 	cwd?: string;
 	timeoutMs?: number;
 	model?: string;
+	session?: SessionInput;
+	/** @internal Legacy runner session id; use session instead. */
 	sessionId?: string;
 	thinking?: ThinkingLevel;
 	speed?: SpeedTier;
@@ -202,10 +205,17 @@ export interface ResolveInput {
 	toolResultBudget?: ToolResultBudgetInput;
 	runsDir?: string;
 	correlationId?: string;
-	/** Pi session id to attach a child headless run to when explicitly set by code API. */
+	session?: SessionInput;
+	/** @internal Legacy runner session id; public callers should use session. */
 	sessionId?: string;
 	/** Pi session id of the parent that launched this run. Injected from ctx, not a model-settable tool arg. */
 	parentSessionId?: string;
+	/** Persisted parent session for cache-sharing forks (injected on the tool path). */
+	parentSessionFile?: string;
+	/** @internal Current parent settings, injected from the host rather than model arguments. */
+	parentModel?: string;
+	/** @internal Current parent thinking level, when exposed by the host. */
+	parentThinking?: ThinkingLevel;
 	/** Optional general gate that pauses a durable worker before model/provider execution. */
 	durableLaunchBarrier?:
 		| DurableLaunchBarrierDescriptor

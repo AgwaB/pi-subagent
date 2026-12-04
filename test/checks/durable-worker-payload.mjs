@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -54,19 +54,16 @@ async function waitForPayloadWorker(options) {
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const root = await mkdtemp(join(tmpdir(), "pi-subagent-payload-"));
-// Model-backed scenarios honor the same overrides as an operator would pass to
-// the tool, so a check run can be pinned to a specific provider/model.
-const checkModel = process.env.PI_SUBAGENT_CHECK_MODEL;
-const checkThinking = process.env.PI_SUBAGENT_CHECK_THINKING;
-const modelInput = {
-	...(checkModel ? { model: checkModel } : {}),
-	...(checkThinking ? { thinking: checkThinking } : {}),
-};
-// Pinned runs use the headless backend (the durable path pi-workflow relies
-// on), which records provider/model in the result envelope; the default run
-// keeps the inline backend used by the other checks.
-const checkBackend = checkModel ? "headless" : "inline";
-const launchInput = { ...modelInput, backend: checkBackend };
+// Every execution uses the offline out-of-process fixture, never a provider.
+const previousPath = process.env.PATH;
+const bin = join(root, "bin");
+await mkdir(bin);
+await copyFile(new URL("../fixtures/session-pi.mjs", import.meta.url), join(bin, "pi"));
+await chmod(join(bin, "pi"), 0o700);
+process.env.PATH = `${bin}:${previousPath}`;
+const checkModel = "fake/payload";
+const checkBackend = "headless";
+const launchInput = { model: checkModel, backend: checkBackend };
 const workerScript = fileURLToPath(
 	new URL("../../src/workers/durable-worker.mjs", import.meta.url),
 );
@@ -580,6 +577,17 @@ try {
 	for (const [label, payloadText] of [
 		["empty-object", "{}\n"],
 		[
+			"unkept-session-directory",
+			(runId, attemptId) => JSON.stringify({
+				input: { task: "must fail before any child starts" }, cwd, backend: "headless", runId, attemptId,
+				startedAt: new Date().toISOString(),
+				sessionLaunch: {
+					session: { mode: "fresh", keep: false, directory: join(root, "forbidden-grant") },
+					config: { cwd, agent: "worker", profile: "fresh" },
+				},
+			}),
+		],
+		[
 			"id-mismatch",
 			JSON.stringify({
 				input: { task: "x" },
@@ -855,20 +863,9 @@ try {
 		timeoutMs: 60_000,
 		pollIntervalMs: 50,
 	});
-	const modelUnavailable =
-		wait.snapshot?.status !== "completed" &&
-		["model", "spawn", "timeout"].includes(wait.snapshot?.failureKind);
-	if (modelUnavailable) {
-		// Scenarios 6 and 7 need a live model. Mirror the integration checks:
-		// report a skip instead of failing where no provider is configured.
-		console.log(
-			JSON.stringify({
-				name: "check-durable-worker-payload",
-				status: "skipped",
-				reason: `model-backed scenarios skipped: ${wait.snapshot?.failureKind}`,
-			}),
-		);
-	} else {
+	assert.equal(wait.snapshot?.status, "completed", JSON.stringify(wait.snapshot));
+	assert.equal(wait.snapshot.backend, "headless");
+	{
 		assert.equal(wait.status, "completed", JSON.stringify(wait));
 		const record = await readRunRecord({ cwd, runId: launched.runId });
 		const attempt = record?.attempts?.find(
@@ -1003,6 +1000,7 @@ try {
 		await assertPinnedModel(join(legacyStore.attemptDir, "result.json"));
 	}
 } finally {
+	process.env.PATH = previousPath;
 	await rm(root, { recursive: true, force: true });
 }
 console.log("durable worker payload checks passed");

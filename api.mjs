@@ -15,6 +15,7 @@ export const formatPruneSubagentRunsSummary =
 export const recordSubagentChildEvent = api.recordSubagentChildEvent;
 export const supportsExplicitExtensionIsolation =
 	api.supportsExplicitExtensionIsolation;
+export const supportsSessionContinuity = api.supportsSessionContinuity;
 export const assertDurableLaunchBarrierV2ExecutionAuthorized =
 	api.assertDurableLaunchBarrierV2ExecutionAuthorized;
 export const createDurableLaunchBarrier = api.createDurableLaunchBarrier;

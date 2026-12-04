@@ -324,7 +324,50 @@ The locator index is only a pointer for finding runs across cwd boundaries. `run
 | `runsDir` | Safe relative artifact root under `cwd`; default `.pi/agent/runs`. |
 | `correlationId` | Optional external trace label, e.g. a workflow run id. It has no scheduling or aggregation semantics. |
 | `captureToolCalls` | Optional redacted debug telemetry for child tool calls. Defaults to `false`; when `true`, supported live event backends write completed tool call summaries as artifacts without full args/results or update streams. |
+| `session` | Session continuity: `{ mode?: "fresh" \| "resume" \| "fork", runId?, keep? }`. See [Session continuity](#session-continuity). Top-level for single runs, `tasks[i].session` for parallel tasks. |
 | `toolResultBudget` | Opt-in transcript hygiene for headless children (code API): `{ maxTotalChars }` caps cumulative retained tool-result characters. When a new tool result would exceed the budget, the oldest retained results are replaced with `[evicted tool result: <tool>, <n> chars]` placeholders (the newest result is never evicted); eviction counts land in `metadata.toolResultBudget`. On a context-length failure with at least one evictable result, the run evicts the oldest ~25% of retained tool-result chars and retries once (`metadata.contextRecovered`). Invalid values are ignored with a recorded warning. Default off; behavior without the option is unchanged. |
+
+## Session continuity
+
+Out-of-process child Pi sessions are kept by default on a best-effort basis, so a later run can continue them. If reserving the session store fails with `keep` omitted, the child runs with `--no-session` and reports disposition `unavailable` with reason `session_store_error`. Explicit `keep: true`, resume and fork still fail rather than silently losing continuity. Ordinary `auto` runs still default to inline and are ephemeral when `keep` is omitted. Request `session: { keep: true }` to require retention (`auto` selects headless, unless a higher-priority rule such as visibility selects tmux). Engine-kept sessions live outside Pi's own session folders, so they never appear in `/resume` or hijack `pi -c`:
+
+```text
+~/.pi/agent/subagent-sessions/<parent session id | safe hashed bucket | no-parent>/<runId>/
+```
+
+| Mode | Input | Behavior |
+|---|---|---|
+| fresh (default) | `session` omitted or `{ keep: false }` | New child. Out-of-process runs are kept with `--session-dir`/`--session-id`; `keep: false` uses `--no-session`. Inline is ephemeral. |
+| resume | `{ mode: "resume", runId }` | Continues a finished run's kept session with `--session <file>`, reusing its agent, observed model, thinking, tools, prompt profile, sandbox and cwd. Explicit `sandbox` may override the inherited policy. Unspecified tools stay unspecified so Pi restores its transcript loadout. The `task` is sent as the next user turn with a fixed `Follow-up instruction:` lead-in, without the agent preamble. The result records `resumedFrom`; the session file and folder are shared along the resume chain. |
+| fork | `{ mode: "fork" }` | Branches a request-time copy of the calling Pi session with `--fork <snapshot file>` (only complete JSONL lines are copied). Later parent turns cannot change a queued fork. The child sees inherited context up to its last completed turn (the in-flight tool call is not replayed). Cache sharing is best-effort (confirmed for Anthropic only): no `--no-context-files`, `--exclude-tools`, role system prompt, `--tools`, `--skills` or `--extensions`; the parent's model and thinking level are used. Role and boundary text go into a `<subagent_instructions>` block at the start of the task. An engine-owned child extension refuses `subagent` calls (the tool stays declared so the cache matches) and sets `prompt_cache_key` to the parent session id when the provider sends one. The result records the original parent path as `forkedFrom` and the copy as `forkSnapshot`. |
+
+Rules:
+
+- `runId` is only for resume; `keep: false` is only for fresh. A resume refuses overrides of the original agent, model, thinking, tools, system prompt, skills, extensions or speed; repeating either the original model selector or its observed provider/model identity is accepted. A fork refuses `agent`, `model`, `thinking`, `tools`, `systemPrompt`, `skills`, `extensions`, `noExtensions`, `speed` and `toolResultBudget`; use `roleContext` for task-local instructions.
+- resume and fork need an out-of-process backend (headless or tmux) and no worktree. `auto` picks headless for resume, fork or explicit `keep: true` (including any parallel task). Explicit inline with any of those is a validation error. Omitted `keep` does not change backend selection; an inline run is simply ephemeral, as its metadata reports.
+- resume requires a terminal source run whose kept session file still exists, in the same cwd. Fork requires a persisted parent session (`--no-session` parents cannot fork) in the same cwd. The Pi tool injects the parent session file, model and thinking level automatically; code API callers pass `parentSessionFile`.
+- One run at a time per session: an exclusive lease (`.lease.json`) refuses a concurrent resume. A stale lease is reclaimed only when its owner and tracked children are proven dead; after the owner relinquishes cleanup, only the children need to be proven dead. The short mutation mutex has a finite, heartbeating stale timeout for crash recovery.
+- Retention follows run pruning and locator expiry: a kept session lives until the last referencing run is pruned or its locator passes the prune threshold (default 30 days), never while the run is active or the session is leased. Locator expiry can delete the session while run records remain; a later resume then reports an expired/unavailable kept session.
+- Results expose `sessionId` and `metadata.session` (`mode`, `keep`, `file`, `resumedFrom`/`forkedFrom`, `disposition`). Pending async results report known provenance but omit unconfirmed creation/attachment disposition.
+- Fork siblings in one parallel call share a parent snapshot captured before scheduling starts. Unused snapshots are removed on cancellation or preparation failure.
+- Session references remain provisional until run bookkeeping commits. Prune, locator cleanup and lease acquisition reconcile abandoned provisional reservations under the session lock.
+
+```json
+{ "agent": "worker", "task": "Fix the failing parser test.", "session": { "keep": true } }
+{ "task": "Also handle the empty-input case.", "session": { "mode": "resume", "runId": "run_..." } }
+{ "task": "Draft unit tests for the parser change we just discussed.", "session": { "mode": "fork" } }
+```
+
+Legacy code-API `sessionId` is independent of `session`: it still passes only `--session-id <id>`, using Pi's cwd session folder and the historical `created`/`resumed` disposition lookup. It does not create an engine session directory, lease or reference, and cannot be combined with `session`. It is not a model-tool argument.
+
+Known continuity limitations:
+
+- Fork cache sharing is confirmed for Anthropic only. In the openai-codex smoke test the first fork request had no cache hit; the client sends child-derived `session-id`/`x-client-request-id` headers even when the body cache key is rewritten. The server-side cause is unconfirmed.
+- Resume configuration comes from `run.json` plus a content sidecar in the engine session directory (system prompt and agent definition), and is structurally validated, not tamper-protected. A workspace writer can alter that snapshot.
+- A launcher crash between fork snapshot creation and run commit can leave an orphaned snapshot; there is no orphan-snapshot sweep. Each fork retains its own parent transcript copy (`fork-parent.jsonl`) for the session's lifetime.
+- An unrecognized `run.json` shape reports an error rather than “not found” (including status, wait and resume).
+- The child-writable session directory also contains lease/reference files; these are not an authority boundary against a malicious child.
+- Forks use the ambient Pi profile, not a reproduction of the parent's CLI flags, runtime-only extensions or tool restrictions. Profile differences can change behavior and cache hits.
 
 ## Sandbox
 
@@ -338,7 +381,7 @@ The locator index is only a pointer for finding runs across cwd boundaries. `run
 
 Rules:
 
-- `sandbox: true` enables sandboxing with **no network access** (deny-all). `false`, `null`, or omission disables sandboxing.
+- `sandbox: true` enables sandboxing with **no network access** (deny-all). `false` or `null` disables sandboxing. Omission disables it for fresh runs, but inherits the source policy on resume.
 - `sandbox: { allowedDomains: [...] }` enables sandboxing with explicit network egress.
 - Process-backed workers (`headless`, `tmux`) can be sandboxed.
 - `inline + sandbox` fails validation because an in-process SDK worker cannot provide per-worker OS sandboxing.
@@ -424,16 +467,24 @@ Backend is optional. When omitted, the engine uses auto-selection:
 | Input condition | Resolved backend |
 |---|---|
 | `visible: true` | `tmux` |
-| `sandbox: true` | `headless`, unless tmux/visible is explicit |
+| sandbox enabled | `headless`, unless tmux/visible is explicit |
+| `speed: "fast"` or `"ultrafast"` (single or any parallel task) | `headless` |
 | worktree isolation requested (`worktree`, `workspace: "worktree"`, `worktreePolicy: "required"`, or `workspace: "auto"` with a sandbox) | `headless` |
 | effective cwd (the `cwd` argument, or the extension context's cwd when the argument is omitted) is a directory other than the parent process cwd | `headless` |
-| normal `agent`/`task` | `inline` |
+| resume, fork or explicit `session.keep: true` (single or any parallel task) | `headless` |
+| no rule above applies | user `defaultBackend` preference, otherwise `inline` |
 
-Supported explicit backend values are `auto`, `inline`, `headless`, and `tmux`. Most users should omit `backend`. Use `visible: true` only when you want a tmux-backed visible worker.
+Rules above apply to `auto`, in table order. Supported explicit backend values are `auto`, `inline`, `headless`, and `tmux`. Most users should omit `backend`. A user-only fallback preference can be set in `~/.pi/agent/pi-subagent.json` (override its path with `PI_SUBAGENT_PREFERENCES_PATH`):
+
+```json
+{ "defaultBackend": "headless" }
+```
+
+`defaultBackend` accepts `"inline"`, `"headless"` or `"tmux"`. It applies only when backend is auto and no visibility, sandbox, speed, isolation/cwd or explicit session need decides. It never overrides an explicit backend. Without the preference, normal single and parallel runs retain the engine's inline default. Use `visible: true` only when you want a tmux-backed visible worker.
 
 `inline` runs the child session inside the parent Pi process and inherits the parent's ambient extensions. An extension that re-registers a built-in tool (for example a `bash` wrapper) binds that tool to the parent's process cwd, so inline cannot guarantee that tools operate inside a managed worktree or in another `cwd`. Auto-selection therefore uses `headless` for those requests, and an explicit `backend: "inline"` combined with a worktree request is rejected as a validation error instead of silently running against the shared checkout.
 
-Child sessions load Pi's normal ambient extensions and skills by default, so package tools such as web access are available when enabled in Pi settings. Pass `noExtensions: true` with a non-empty `extensions` list for explicit-only extension loading, or pass `extensions: []` to disable all child extensions. Pass `skills: []` to disable child skills. Recursive subagent spawning is blocked by excluding the `subagent` tool from child sessions.
+Child sessions load Pi's normal ambient extensions and skills by default, so package tools such as web access are available when enabled in Pi settings. Pass `noExtensions: true` with a non-empty `extensions` list for explicit-only extension loading, or pass `extensions: []` to disable all child extensions. Pass `skills: []` to disable child skills. Recursive subagent spawning is blocked by excluding the `subagent` tool in ordinary children; forks keep the declaration for cache compatibility but block calls through the fork-child extension.
 
 ## Agent definitions
 
@@ -538,7 +589,7 @@ Every run keeps its task text in `task.md` (foreground runs write it when the at
 
 `run.json` records a `parentSessionId` field: the Pi session id of the session that launched the run, injected from the tool context (not a model-settable argument); programmatic `runSubagent()` callers may pass it explicitly. Consumers (e.g. status panels) can use it to scope a shared per-`cwd` runs directory to the session that owns each run. The field is omitted when no session id is available, and older records simply lack it.
 
-Recent runs also write a small locator file under Pi's global subagent-run index. Locators older than `PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS` (default 30 days; a negative value disables pruning) are swept in the background the first time a process writes a locator, at most 500 per sweep, and again whenever the run panel lists the index. A locator contains the `runId`, absolute `cwd`, optional `runsDir`, optional `parentSessionId`, optional `correlationId`, and `updatedAt`. It is not authoritative evidence and can become stale if the pointed-to run directory is moved or deleted; use `run.json`, `events.jsonl`, and attempt `result.json` as the source of truth.
+Recent runs also write a small locator file under Pi's global subagent-run index. Locators older than `PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS` (default 30 days; a negative value disables pruning) are swept in the background the first time a process writes a locator, at most 500 per sweep, and again whenever the run panel lists the index. A locator contains `schemaVersion`, `runId`, absolute `cwd`, optional `runsDir`, optional `parentSessionId`, optional `correlationId`, optional `session` metadata (kept location and provenance), and `updatedAt`. It is an index rather than authoritative execution evidence and can become stale if the pointed-to run directory is moved or deleted; use `run.json`, `events.jsonl`, and attempt `result.json` for execution state. When the run record is missing, locator `session` metadata is also used for session cleanup, subject to root and lease checks. Malformed or non-terminal run records expire only the locator, leaving their sessions untouched.
 
 Older `schemaVersion: 1` artifacts under `<run-id>/<task-id>/` are still readable for compatibility.
 
@@ -576,7 +627,7 @@ The panel refreshes live every 1.5s, including the open detail or file view of a
 
 In the interactive TUI, a below-editor activity widget shows the current session's running runs and runs that finished in the last 30s as one summary line. With the editor empty and focused, `↓` selects its line and `Enter` opens `/subagent panel`: the run's detail when the line shows one run, otherwise the list with the first shown run (oldest running first, then the most recently finished) selected; closing the panel returns to the editor. `Esc` on the selected line returns to the editor, and any other key reaches the editor. The selected line is shared with other extensions' below-editor widgets that use the same process-wide record (`Symbol.for("pi.belowEditorFocus.v1")`, see `src/below-editor-focus.ts`; agent-workflow's runs widget, rank 200, sits under this one, rank 100): `↓`/`↑` on a selected line move to the next or previous line, `↑` past the first returns to the editor, and `Enter` opens only the selected widget. The widget follows runs this Pi process starts for the session (from their run locator writes) plus, once at session start, this session's runs created in the last 24h; it never scans the whole run index on a timer. It re-reads only those runs every 1.5s while a `subagent` tool call is in flight or it has runs to show, and installs nothing outside the TUI. `/subagent widget off` turns it off, `/subagent widget on` turns it back on, and `/subagent widget` toggles; the choice applies at once and is saved as `widget` in `~/.pi/agent/pi-subagent.json` (override the path with `PI_SUBAGENT_PREFERENCES_PATH`).
 
-Stale or malformed locators are skipped. Active runs whose process metadata is dead and whose heartbeat/update timestamp is stale are rendered read-only as failed ("stopped responding"; failure `stale` under `i`), and so is a run whose `run.json` still says it is active after every attempt it recorded as active was found dead; the panel does not mutate run records. It may prune old stale locator pointers only; use `action:"reconcile"` to repair local registry state from durable artifacts when possible.
+Stale or malformed locators are skipped. Active runs whose process metadata is dead and whose heartbeat/update timestamp is stale are rendered read-only as failed ("stopped responding"; failure `stale` under `i`), and so is a run whose `run.json` still says it is active after every attempt it recorded as active was found dead; the panel does not mutate run records. It may prune old stale locator pointers only, never session files; use `action:"reconcile"` to repair local registry state from durable artifacts when possible.
 
 The panel is for human inspection; existing-run tool actions remain the programmatic interface.
 
@@ -588,6 +639,7 @@ Operator-facing:
 |---|---|---|
 | `PI_SUBAGENT_RUN_INDEX_DIR` | `~/.pi/agent/subagent-runs` | Directory for the global run-locator index used to resolve a `runId` without `cwd`. |
 | `PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS` | 30 days | Age after which locators are swept (background sweep on locator writes and when the panel lists runs). Negative disables pruning. |
+| `PI_SUBAGENT_SESSION_ROOT` | `~/.pi/agent/subagent-sessions` | Root for kept child sessions (see [Session continuity](#session-continuity)). |
 | `PI_SUBAGENT_HEARTBEAT_MS` | `5000` | Durable-worker heartbeat interval written to the attempt record; reconciliation treats missing heartbeats as liveness evidence. |
 | `PI_SUBAGENT_EVENT_READ_CACHE_MAX` | `64` | Maximum `events.jsonl` files kept in the in-process read cache used by status/wait/panel. `0` disables the cache. |
 | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Pi's agent directory; the sandbox grants write access to exactly its `settings.json.lock`, `auth.json.lock`, and `trust.json.lock`. |
@@ -608,7 +660,9 @@ Test-only seams (used by `npm run validate`; no effect in normal operation unles
 | `PI_SUBAGENT_DURABLE_WORKER_START_DELAY_MS` | Delays worker execution start so interrupt checks can race it. |
 | `PI_SUBAGENT_DURABLE_WORKER_TERMINAL_WRITE_DELAY_MS` | Delays the worker's terminal write to exercise late-commit paths. |
 | `PI_SUBAGENT_PANEL_NOW_MS` | Fixes the panel's notion of "now" for deterministic rendering. |
-| `PI_SUBAGENT_CHECK_MODEL`, `PI_SUBAGENT_CHECK_THINKING` | Pins model-backed check scenarios to a provider/model and thinking level; without credentials those scenarios report `skipped`. |
+| `PI_SUBAGENT_CHECK_MODEL`, `PI_SUBAGENT_CHECK_THINKING` | Pins model-backed integration scenarios to a provider/model and thinking level; static payload checks always use an offline fixture. |
+| `PI_SUBAGENT_OFFLINE_CHECK` | Set to `1` by the check preload by default, including individual checks: refuses real inline SDK imports (test fakes still work); the preload also installs a refusing `pi` fallback on PATH. |
+| `PI_SUBAGENT_OFFLINE_BIN` | Internal preload marker inherited by check subprocesses so they retain the same refusing PATH fallback. |
 
 ## Development validation
 
@@ -617,9 +671,11 @@ In this source checkout:
 ```bash
 npm install --legacy-peer-deps   # peer deps (pi-coding-agent) are required for typecheck
 npm run check                    # typecheck + static checks
-npm run check:all                # plus model-backed integration checks (needs model auth)
+npm run check:all                # plus SDK-local and model integration checks (needs model auth)
 npm run validate
 npm pack --dry-run --json
 ```
 
-Every `check:*` script preloads `test/support/isolate-run-index.mjs`, which points `PI_SUBAGENT_RUN_INDEX_DIR` at a per-process temp directory so checks never write locators into your real `~/.pi/agent/subagent-runs`. Run a single check through npm (`npm run check:panel`), or preload it yourself when invoking node directly: `node --import ./test/support/isolate-run-index.mjs ./test/checks/panel.mjs`.
+`check:static` is fully offline: session/payload executions use a fake `pi`, and unexpected real inline SDK or CLI execution fails closed. Pure host-package resolution stays in the static suite. The installed-SDK compatibility, host/worker execution and loopback-provider checks are separate in `npm run check:sdk-local`, required by `release:check` and `check:all`. Individual SDK checks prove offline refusal; only the SDK-local aggregate and model/integration suites explicitly opt out (`PI_SUBAGENT_ALLOW_LOCAL_SDK_CHECK=1`). No model credentials are needed for static checks.
+
+Runtime `check:*` scripts preload `test/support/isolate-run-index.mjs`, which points `PI_SUBAGENT_RUN_INDEX_DIR` at a per-process temp directory so checks never write locators into your real `~/.pi/agent/subagent-runs`. Run a single check through npm (`npm run check:panel`), or preload it yourself when invoking node directly: `node --import ./test/support/isolate-run-index.mjs ./test/checks/panel.mjs`.

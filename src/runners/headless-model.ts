@@ -1,12 +1,13 @@
 import { once } from "node:events";
 import { createReadStream, createWriteStream } from "node:fs";
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildAgentSystemPrompt, type AgentDefinition } from "../agents.ts";
 import {
 	createAttemptArtifactStore,
+	createRunId,
 	type ArtifactRef,
 	type ProcessMetadata,
 	type ResultEnvelope,
@@ -35,6 +36,8 @@ import type {
 import { abortFailureKind, sandboxAllowedDomains } from "../core/constants.ts";
 import { SandboxUnavailableError, withSandboxedArgv } from "../sandbox/srt.ts";
 import { AttemptActivityRecorder } from "./activity.ts";
+import type { SessionInput, SessionLaunch } from "../sessions/types.ts";
+import { freshSession, sessionResultMetadata } from "../sessions/continuity.ts";
 import {
 	flushToolCallTelemetry,
 	ToolCallTelemetryCollector,
@@ -62,6 +65,8 @@ export interface RunHeadlessModelOptions {
 	correlationId?: string;
 	parentSessionId?: string;
 	sessionId?: string;
+	session?: SessionInput;
+	sessionLaunch?: SessionLaunch;
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	piCommand?: string;
@@ -186,6 +191,7 @@ type SessionManagerModule = {
 	};
 };
 
+// Legacy code API: query Pi's cwd session folder before launching, exactly as before.
 export async function resultSessionMetadata(
 	cwd: string,
 	sessionId: string | undefined,
@@ -193,45 +199,25 @@ export async function resultSessionMetadata(
 	if (sessionId === undefined) {
 		return { session: { requested: false, disposition: "ephemeral" } };
 	}
-
 	try {
 		const sessionCwd = await realpath(cwd).catch(() => cwd);
-		const mod = (await import(
-			"@earendil-works/pi-coding-agent"
-		)) as SessionManagerModule;
+		const mod = (await import("@earendil-works/pi-coding-agent")) as SessionManagerModule;
 		if (typeof mod.SessionManager?.list !== "function") {
-			return {
-				sessionId,
-				session: {
-					id: sessionId,
-					requested: true,
-					disposition: "unavailable",
-					reason: "resume_unsupported",
-				},
-			};
+			return { sessionId, session: { id: sessionId, requested: true, disposition: "unavailable", reason: "resume_unsupported" } };
 		}
 		const sessions = await mod.SessionManager.list(sessionCwd);
-		return {
-			sessionId,
-			session: {
-				id: sessionId,
-				requested: true,
-				disposition: sessions.some((session) => session.id === sessionId)
-					? "resumed"
-					: "created",
-			},
-		};
+		return { sessionId, session: { id: sessionId, requested: true,
+			disposition: sessions.some((session) => session.id === sessionId) ? "resumed" : "created" } };
 	} catch {
-		return {
-			sessionId,
-			session: {
-				id: sessionId,
-				requested: true,
-				disposition: "unavailable",
-				reason: "session_store_error",
-			},
-		};
+		return { sessionId, session: { id: sessionId, requested: true, disposition: "unavailable", reason: "session_store_error" } };
 	}
+}
+
+export function runnerSessionLaunch(options: RunHeadlessModelOptions, runId: string): SessionLaunch {
+	return options.sessionLaunch ?? {
+		session: freshSession(options, runId, "headless"),
+		config: { cwd: resolve(options.cwd ?? process.cwd()), agent: options.agent, profile: "fresh" },
+	};
 }
 
 function toBuffer(chunk: Buffer | string): Buffer {
@@ -575,7 +561,11 @@ function parsedErrorsAreFatal(
 	);
 }
 
-function buildPrompt(options: RunHeadlessModelOptions): string {
+export function buildPrompt(options: RunHeadlessModelOptions): string {
+	if (options.sessionLaunch?.session.mode === "resume") return `Follow-up instruction:\n${options.task}`;
+	if (options.sessionLaunch?.config.profile === "fork") {
+		return `<subagent_instructions>\nYou are a child forked from the parent session. The conversation above is inherited context. Its tool calls are history, not live actions; work that was in progress is not continued. Do not launch other agents or orchestrate the whole task. Complete only the assignment below and report the result.\n${options.roleContext ? `\nRole instructions:\n${options.roleContext}\n` : ""}</subagent_instructions>\n\nTask:\n${options.task}`;
+	}
 	if (options.systemPrompt !== undefined) return options.task;
 	const sections = [
 		`You are the Pi subagent named ${JSON.stringify(options.agent)}.`,
@@ -600,12 +590,22 @@ export function buildPiArgv(
 		"json",
 		"--print",
 	];
+	const launch = runnerSessionLaunch(options, options.runId ?? options.sessionId ?? createRunId());
+	const session = launch.session;
 	if (options.sessionId !== undefined) {
 		argv.push("--session-id", options.sessionId);
-	} else {
-		argv.push("--no-session");
-	}
-	argv.push("--no-context-files", "--exclude-tools", "subagent");
+	} else if (session.mode === "resume") {
+		if (session.file === undefined) throw new Error("resume requires a kept session file.");
+		argv.push("--session", session.file);
+	} else if (session.keep && session.directory !== undefined && session.id !== undefined) {
+		if (session.mode === "fork") {
+			if (session.forkSnapshot === undefined) throw new Error("fork requires a request-time parent snapshot.");
+			argv.push("--fork", session.forkSnapshot);
+		}
+		argv.push("--session-dir", session.directory, "--session-id", session.id);
+	} else argv.push("--no-session");
+	const forkProfile = launch.config.profile === "fork";
+	if (!forkProfile) argv.push("--no-context-files", "--exclude-tools", "subagent");
 	const model = options.model ?? options.agentDefinition?.model;
 	const thinking = options.thinking ?? options.agentDefinition?.thinking;
 	const tools = options.tools ?? options.agentDefinition?.tools;
@@ -616,9 +616,9 @@ export function buildPiArgv(
 				? undefined
 				: buildAgentSystemPrompt(options.agentDefinition);
 
-	if (options.systemPrompt !== undefined) {
+	if (!forkProfile && options.systemPrompt !== undefined) {
 		argv.push("--system-prompt", options.systemPrompt);
-	} else if (agentSystemPrompt !== undefined) {
+	} else if (!forkProfile && agentSystemPrompt !== undefined) {
 		argv.push(
 			options.agentDefinition?.systemPromptMode === "replace"
 				? "--system-prompt"
@@ -629,22 +629,23 @@ export function buildPiArgv(
 	if (model !== undefined) argv.push("--model", model);
 	if (thinking !== undefined) argv.push("--thinking", thinking);
 	if (options.speed !== undefined) argv.push(`--${options.speed}`);
-	if (tools !== undefined && tools.length > 0)
+	if (!forkProfile && tools !== undefined && tools.length > 0)
 		argv.push("--tools", tools.join(","));
-	else if (tools !== undefined) argv.push("--no-tools");
-	if (options.skills !== undefined && options.skills.length === 0)
+	else if (!forkProfile && tools !== undefined) argv.push("--no-tools");
+	if (!forkProfile && options.skills !== undefined && options.skills.length === 0)
 		argv.push("--no-skills");
-	else for (const skill of options.skills ?? []) argv.push("--skill", skill);
-	if (
+	else if (!forkProfile) for (const skill of options.skills ?? []) argv.push("--skill", skill);
+	if (!forkProfile && (
 		options.noExtensions === true ||
 		(options.extensions !== undefined && options.extensions.length === 0)
-	)
-		argv.push("--no-extensions");
-	for (const extension of options.extensions ?? [])
-		argv.push("--extension", extension);
+	)) argv.push("--no-extensions");
+	if (!forkProfile) for (const extension of options.extensions ?? []) argv.push("--extension", extension);
+	if (forkProfile) argv.push("--extension", fileURLToPath(new URL("./fork-child-extension.ts", import.meta.url)));
 	if (normalizeToolResultBudget(options.toolResultBudget).budget !== undefined)
 		argv.push("--extension", toolResultBudgetExtensionPath());
-	argv.push(buildPrompt(options));
+	const prompt = buildPrompt({ ...options, sessionLaunch: launch });
+	// Pi interprets leading '-' as flags and '@' as file inclusion, even after '--'.
+	argv.push(/^[-@]/u.test(prompt) ? `Task instruction:\n${prompt}` : prompt);
 	return argv as [string, ...string[]];
 }
 
@@ -1107,7 +1108,7 @@ export async function runHeadlessModel(
 	const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
 	const cwd = resolve(options.cwd ?? process.cwd());
 	const artifactCwd = resolve(options.artifactCwd ?? cwd);
-	const sessionMetadata = await resultSessionMetadata(cwd, options.sessionId);
+	const legacySessionMetadata = options.sessionId === undefined ? undefined : await resultSessionMetadata(cwd, options.sessionId);
 	const startedAt = new Date();
 	const store = await createAttemptArtifactStore({
 		cwd: artifactCwd,
@@ -1115,6 +1116,10 @@ export async function runHeadlessModel(
 		attemptId: options.attemptId,
 		runsDir: options.runsDir,
 	});
+	const sessionLaunch = runnerSessionLaunch(options, store.runId);
+	options = { ...options, sessionLaunch };
+	if (sessionLaunch.session.keep && sessionLaunch.session.directory !== undefined)
+		await mkdir(sessionLaunch.session.directory, { recursive: true, mode: 0o700 });
 	const argv = buildPiArgv(options);
 	const activity = new AttemptActivityRecorder(store.attemptDir, cwd);
 	const budget = normalizeToolResultBudget(options.toolResultBudget);
@@ -1167,7 +1172,7 @@ export async function runHeadlessModel(
 						{
 							sandbox: options.sandbox,
 							cwd,
-							writablePaths: [store.taskDir],
+							writablePaths: [store.taskDir, ...(sessionLaunch.session.directory === undefined ? [] : [sessionLaunch.session.directory])],
 							signal: options.signal,
 						},
 						(launch) =>
@@ -1313,7 +1318,7 @@ export async function runHeadlessModel(
 		correlationId: options.correlationId,
 		metadata: {
 			...resultMetadataFromParse(parsed, contextLength, outcome),
-			...sessionMetadata,
+			...(legacySessionMetadata ?? await sessionResultMetadata(sessionLaunch.session)),
 			...(options.parentSessionId === undefined
 				? {}
 				: { parentSessionId: options.parentSessionId }),

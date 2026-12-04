@@ -434,11 +434,12 @@ try {
 		? executionInputAfterDurableLaunch(input)
 		: { ...input, async: false, onComplete: undefined };
 	preparedExecution = await orchestration.prepareSubagentExecution({
-		input: executionInput,
+		input: { ...executionInput, backend: payload.backend },
 		cwd,
 		runId,
 		attemptId,
 		resumeExistingAttempt: true,
+		sessionLaunch: payload.sessionLaunch,
 		requiresDurableWorkerBinding: Boolean(input?.durableLaunchBarrier),
 	});
 	if (input?.durableLaunchBarrier) {
@@ -542,6 +543,8 @@ try {
 	}
 } finally {
 	if (heartbeat !== undefined) clearInterval(heartbeat);
+	if (payload.sessionLaunch !== undefined)
+		await orchestration.releasePreparedSession(payload.sessionLaunch).catch(() => undefined);
 }
 if (terminalResult !== undefined) {
 	spawnTerminalFinalizer({
