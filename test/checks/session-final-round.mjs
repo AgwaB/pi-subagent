@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, rmSync } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createJiti } from "jiti";
 import { runSubagent, waitForSubagent } from "../../src/api.ts";
 import { readRunRecord } from "../../src/artifacts/index.ts";
@@ -158,7 +159,7 @@ try {
 	const reacquired = await acquireSessionLease(sourceRecord.session.directory, ref("run_commit_reacquired"));
 	await releaseSessionLease(sourceRecord.session.directory, reacquired);
 
-	// G6: the panel expires only locators, even when their transcript still exists.
+	// G6/H1: the panel never expires a locator that indexes a kept session; the sweep cleans both later.
 	await awaitRunLocatorSweepForTests();
 	const panelSource = await runSubagent({ cwd, backend: "headless", task: "panel missing run" });
 	const panelSession = (await record(panelSource)).session;
@@ -169,9 +170,13 @@ try {
 	panel = new SubagentPanel(cwd, { fg: (_color, text) => text, bold: (text) => text }, { requestRender() {} }, () => {});
 	clearInterval(panel.timer);
 	await until(() => !panel.loading);
-	assert.equal(await readRunLocator(panelSource.runId), null);
+	assert.ok(panelSession.directory);
+	assert.equal((await readRunLocator(panelSource.runId))?.session?.directory, panelSession.directory);
 	assert.equal(await exists(panelSession.file), true);
 	panel.dispose(); panel = undefined;
+	for (let i = 0; i < 10 && await readRunLocator(panelSource.runId); i += 1) await pruneStaleRunLocators({ maxEntries: 10000 });
+	assert.equal(await readRunLocator(panelSource.runId), null);
+	assert.equal(await exists(panelSession.directory), false);
 	const foreign = await runSubagent({ cwd, backend: "headless", task: "quiet foreign warning" });
 	const foreignSession = (await record(foreign)).session;
 	const warnings = [];
@@ -247,7 +252,34 @@ try {
 	});
 	child = undefined;
 	await withSessionLock(directory, async () => { await assertSessionLockHeld(directory); });
-	console.log(JSON.stringify({ name: "check-session-final-round", status: "completed", fixes: ["G2", "G4", "G5", "G6", "G7", "G9", "G10"] }));
+
+	// H5: a recreated mutex directory fails the held-lock check, even if it reuses the inode.
+	const recreated = sessionDirectory("final-round", "run_recreated_lock");
+	const recreatedLock = join(process.env.PI_SUBAGENT_SESSION_ROOT, ".locks", `${createHash("sha256").update(resolve(recreated)).digest("hex")}.lock`);
+	for (const recreate of ["directory", "same-inode"]) {
+		await assert.rejects(() => withSessionLock(recreated, async () => {
+			await assertSessionLockHeld(recreated);
+			assert.deepEqual(await readdir(recreatedLock), ["owner.token"]);
+			const before = await lstat(recreatedLock);
+			if (recreate === "directory") {
+				await rm(recreatedLock, { recursive: true });
+				await mkdir(recreatedLock);
+				await writeFile(join(recreatedLock, "owner.token"), "successor");
+			} else {
+				// Models ext4 inode reuse: same dev/ino, but a successor's token.
+				await writeFile(join(recreatedLock, "owner.token"), "successor");
+				const after = await lstat(recreatedLock);
+				assert.equal(after.ino, before.ino);
+				assert.equal(after.dev, before.dev);
+			}
+			await assertSessionLockHeld(recreated);
+		}), /compromised/);
+		assert.equal(await readFile(join(recreatedLock, "owner.token"), "utf8"), "successor", "a stale holder never removes the successor mutex");
+		await rm(recreatedLock, { recursive: true });
+	}
+	await withSessionLock(recreated, async () => { await sleep(1200); await assertSessionLockHeld(recreated); });
+	assert.equal(await exists(recreatedLock), false, "release removes the token and the mutex");
+	console.log(JSON.stringify({ name: "check-session-final-round", status: "completed", fixes: ["G2", "G4", "G5", "G6", "G7", "G9", "G10", "H1", "H5"] }));
 } finally {
 	panel?.dispose();
 	if (child && child.exitCode === null && child.signalCode === null) { const exited = once(child, "exit"); child.kill("SIGKILL"); await exited; }

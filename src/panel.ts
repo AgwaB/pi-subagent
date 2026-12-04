@@ -997,7 +997,10 @@ async function loadRunFromLocator(
 		const runDirStat = await stat(runDir).catch(() => null);
 		if (runDirStat === null || !runDirStat.isDirectory()) {
 			options.cache?.runs.delete(cacheKey);
+			// A locator that records a kept session is the only index to that
+			// session; leave it for the locator sweep, which also cleans the session.
 			if (
+				locator.session?.directory === undefined &&
 				locatorOlderThanPruneThreshold(locator) &&
 				(await removeRunLocator(locator.runId, { cleanupSession: false }))
 			) {

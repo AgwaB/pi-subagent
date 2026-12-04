@@ -54,6 +54,7 @@ import { registerActivityWidget } from "./activity-widget.ts";
 import { showSubagentPanel } from "./panel.ts";
 import { WorkspacePolicyError } from "./workspace/worktree.ts";
 import { SESSION_MODES } from "./sessions/types.ts";
+import { applyResumeSourceCwd } from "./sessions/continuity.ts";
 import { isThinkingLevel } from "./core/constants.ts";
 
 const TOOL_NAME = "subagent";
@@ -142,7 +143,7 @@ const SESSION_SCHEMA = Type.Object({
 }, {
 	additionalProperties: false,
 	description:
-		'Session continuity. fresh (default): new child; ordinary inline runs are not kept. Explicit keep:true requires retention (auto selects headless). resume: continue a finished run by runId with its original agent, model, tools and cwd; send only the new instruction as task. fork: branch this conversation up to its last completed turn; prompt-cache sharing is best effort (confirmed for Anthropic only); no agent/model/thinking/tools/systemPrompt/skills/extensions overrides; write a self-contained task (roleContext allowed). resume and fork need an out-of-process backend and no worktree.',
+		'Session continuity. fresh (default): new child; ordinary inline runs are not kept. Explicit keep:true requires retention (auto selects headless). resume: continue a finished run by runId with its original agent, model and tools; omit cwd to resume in the source run cwd (a different explicit cwd is refused); send only the new instruction as task. fork: branch this conversation up to its last completed turn; prompt-cache sharing is best effort (confirmed for Anthropic only); no agent/model/thinking/tools/systemPrompt/skills/extensions overrides; write a self-contained task (roleContext allowed). resume and fork need an out-of-process backend and no worktree.',
 });
 const SUBAGENT_TASK_SCHEMA = Type.Object({
 	agent: Type.Optional(Type.String({ minLength: 1 })),
@@ -179,6 +180,12 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 		}),
 	),
 });
+
+const SUPPORTED_TASK_KEYS = new Set([
+	...Object.keys(SUBAGENT_TASK_SCHEMA.properties),
+	"thinkingLevel",
+	"reasoningLevel",
+]);
 
 interface ToolTextContent {
 	type: "text";
@@ -685,6 +692,15 @@ function unsupportedPathError(
 	const unknownKeys = Object.keys(raw).filter((key) => !SUPPORTED_KEYS.has(key));
 	if (unknownKeys.length > 0) {
 		return `unsupported subagent option(s): ${formatKeyList(unknownKeys)}.`;
+	}
+	// Per-task keys follow the tool schema; legacy sessionId is code-API only.
+	if (Array.isArray(raw.tasks)) {
+		for (const [index, task] of raw.tasks.entries()) {
+			if (!isRecord(task)) continue;
+			const unknownTaskKeys = Object.keys(task).filter((key) => !SUPPORTED_TASK_KEYS.has(key));
+			if (unknownTaskKeys.length > 0)
+				return `unsupported subagent option(s) in tasks[${index}]: ${formatKeyList(unknownTaskKeys)}.`;
+		}
 	}
 
 	if (mode === "parallel") {
@@ -1238,6 +1254,10 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 				if (!validation.ok) return validationFailure(validation.failure);
 
 				injectParentSessionContext(validation.input, ctx, pi);
+
+				// An omitted cwd on resume continues in the source run's recorded
+				// cwd, not the host context cwd; an explicit cwd is still checked.
+				await applyResumeSourceCwd(validation.input, cwd);
 
 				// The effective cwd is the extension context's cwd, not the host
 				// process cwd. Pin it on the input before backend resolution so a

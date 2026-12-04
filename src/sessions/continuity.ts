@@ -114,6 +114,34 @@ function assertTerminal(record: RunRecord): void {
 		throw new SessionValidationError("resume source run is still running; wait or reconcile it first.");
 }
 
+async function resumeSourceCwd(session: ResolveInput["session"], cwd: string): Promise<string | undefined> {
+	if (session?.mode !== "resume" || session.runId === undefined) return undefined;
+	try {
+		const recorded = (await readRunRecord(await resolveRunRef({ runId: session.runId }, cwd)))?.sessionConfig?.cwd;
+		return typeof recorded === "string" && recorded.length > 0 ? recorded : undefined;
+	} catch {
+		return undefined; // resolveContinuation reports the missing or unreadable source.
+	}
+}
+
+/**
+ * An omitted cwd on resume means the source run's recorded cwd. Explicit cwd
+ * values (top-level or per task) are left alone and checked by resolveContinuation.
+ */
+export async function applyResumeSourceCwd(input: ResolveInput, cwd: string): Promise<void> {
+	if (input.cwd !== undefined) return;
+	if (input.tasks === undefined) {
+		const sourceCwd = await resumeSourceCwd(input.session, cwd);
+		if (sourceCwd !== undefined) input.cwd = sourceCwd;
+		return;
+	}
+	for (const task of input.tasks) {
+		if (task.cwd !== undefined) continue;
+		const sourceCwd = await resumeSourceCwd(task.session ?? input.session, cwd);
+		if (sourceCwd !== undefined) task.cwd = sourceCwd;
+	}
+}
+
 export async function resolveContinuation(input: ResolveInput, cwd: string, backend: ResolvedBackend): Promise<{ session?: RunSessionMetadata; config?: SessionExecutionConfig }> {
 	const mode = input.session?.mode ?? "fresh";
 	if (mode === "fresh") return {};
@@ -139,7 +167,7 @@ export async function resolveContinuation(input: ResolveInput, cwd: string, back
 		config.model = observed.model ?? config.model;
 		const launch = { session: { ...session, mode: "resume" as const, file, resumedFrom: sourceRunId }, config };
 		assertSessionLaunch(launch);
-		if (!await sameCwd(cwd, config.cwd)) throw new SessionValidationError("resume cwd mismatch: run from the original cwd.");
+		if (!await sameCwd(cwd, config.cwd)) throw new SessionValidationError(`resume cwd mismatch: the source run used cwd ${config.cwd}; omit cwd or pass that cwd.`);
 		for (const key of ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed"] as const) {
 			if (key === "model" && input.model !== undefined && input.model === config.modelSelector) continue;
 			if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(config[key]))

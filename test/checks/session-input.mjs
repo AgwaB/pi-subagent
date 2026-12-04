@@ -78,6 +78,7 @@ for (const schema of [tool.parameters.properties.session, tool.parameters.proper
 assert.match(tool.parameters.properties.session.description, /ordinary inline runs are not kept/);
 assert.match(tool.parameters.properties.session.description, /keep:true requires retention \(auto selects headless\)/);
 assert.match(tool.parameters.properties.session.description, /prompt-cache sharing is best effort \(confirmed for Anthropic only\)/);
+assert.match(tool.parameters.properties.session.description, /omit cwd to resume in the source run cwd \(a different explicit cwd is refused\)/);
 for (const session of [{ mode: "resume" }, { mode: "fork", keep: false }]) {
 	const result = await tool.execute("session-invalid", { task: "inspect", session }, undefined, undefined, { cwd: process.cwd() });
 	assert.equal(result.isError, true);

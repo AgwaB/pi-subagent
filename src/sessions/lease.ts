@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import * as nodeFs from "node:fs";
+import { lstat, mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -10,6 +11,20 @@ import { reconcileSessionReferences } from "./references.ts";
 
 const lockfile = createRequire(import.meta.url)("proper-lockfile") as {
 	lock(path: string, options: Record<string, unknown>): Promise<() => Promise<void>>;
+};
+// A random token inside the mutex directory detects a recreated lock even when
+// the filesystem reuses its inode. proper-lockfile removes the lock with rmdir,
+// so drop the token first to keep release and stale takeover working.
+const LOCK_TOKEN_FILE = "owner.token";
+const lockFs = {
+	...nodeFs,
+	rmdir(path: string, callback: (error: NodeJS.ErrnoException | null) => void): void {
+		nodeFs.rm(join(path, LOCK_TOKEN_FILE), { force: true }, () => nodeFs.rmdir(path, callback));
+	},
+	rmdirSync(path: string): void {
+		nodeFs.rmSync(join(path, LOCK_TOKEN_FILE), { force: true });
+		nodeFs.rmdirSync(path);
+	},
 };
 const SAFE_COMPONENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/u;
 export const SESSION_LEASE_FILE = ".lease.json";
@@ -65,14 +80,26 @@ export async function withSessionLock<T>(directory: string, fn: () => Promise<T>
 	// The identity-fenced session lease below remains the long-running ownership gate.
 	let compromised = false;
 	const release = await lockfile.lock(lockPath, {
-		realpath: false, lockfilePath: lockPath, stale: 5000,
+		realpath: false, lockfilePath: lockPath, stale: 5000, fs: lockFs,
 		onCompromised: () => { compromised = true; }, // Never throw from a heartbeat timer into the host.
 		update: 1000, retries: { retries: 300, factor: 1, minTimeout: 25, maxTimeout: 25 },
 	});
+	const token = randomBytes(16).toString("hex");
+	const tokenPath = join(lockPath, LOCK_TOKEN_FILE);
+	try {
+		const acquired = await lstat(lockPath);
+		await writeFile(tokenPath, token, { flag: "wx", mode: 0o600 });
+		// Restore the mtime proper-lockfile recorded, or its heartbeat sees a foreign update.
+		await utimes(lockPath, acquired.atime, acquired.mtime);
+	} catch (error) {
+		await release().catch(() => undefined);
+		throw error;
+	}
 	const identity = await lstat(lockPath);
 	const check = async () => {
 		const current = await lstat(lockPath).catch(() => null);
-		if (current === null || current.dev !== identity.dev || current.ino !== identity.ino) compromised = true;
+		const currentToken = await readFile(tokenPath, "utf8").catch(() => null);
+		if (current === null || current.dev !== identity.dev || current.ino !== identity.ino || currentToken !== token) compromised = true;
 		if (compromised) throw new SessionValidationError("session mutation lock was compromised; retry the operation.");
 	};
 	try {
