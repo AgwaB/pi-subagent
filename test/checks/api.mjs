@@ -24,6 +24,7 @@ import {
 	runSubagent,
 	SubagentValidationError,
 	supportsExplicitExtensionIsolation,
+	supportsSessionContinuity,
 	waitForDurableLaunchBarrierAck,
 	waitForDurableLaunchBarrierReady,
 	waitForDurableLaunchBarrierV2Ack,
@@ -33,6 +34,7 @@ import {
 import { createAttemptArtifactStore } from "../../src/artifacts/index.ts";
 import { startAsyncSubagentRun } from "../../src/orchestrate/async.ts";
 
+assert.equal(process.env.PI_SUBAGENT_OFFLINE_CHECK, "1", "individual API checks must be fenced");
 assert.equal(pkg.exports["./api"].default, "./api.mjs");
 assert.equal(pkg.exports["./api"].types, "./src/api.ts");
 assert.equal(typeof runSubagent, "function");
@@ -44,6 +46,8 @@ assert.equal(typeof reconcileSubagentRun, "function");
 assert.equal(typeof recordSubagentChildEvent, "function");
 assert.equal(typeof supportsExplicitExtensionIsolation, "function");
 assert.equal(supportsExplicitExtensionIsolation(), true);
+assert.equal(typeof supportsSessionContinuity, "function");
+assert.equal(supportsSessionContinuity(), true);
 assert.equal(typeof createDurableLaunchBarrier, "function");
 assert.equal(typeof durableLaunchBarrierDigest, "function");
 assert.equal(typeof DurableLaunchBarrierError, "function");
@@ -265,6 +269,9 @@ try {
 			pollIntervalMs: 100,
 		});
 		assert.equal(waitedParallel.status, "completed");
+		assert.equal(waitedParallel.snapshot.status, "failed");
+		const logs = await getSubagentLogs({ cwd, runId: item.runId });
+		assert.match(logs.logText.stderr, /offline check refuses the real inline Pi SDK/);
 		assert.ok(
 			["completed", "failed", "cancelled"].includes(
 				waitedParallel.snapshot?.status ?? "",

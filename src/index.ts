@@ -53,6 +53,8 @@ import {
 import { registerActivityWidget } from "./activity-widget.ts";
 import { showSubagentPanel } from "./panel.ts";
 import { WorkspacePolicyError } from "./workspace/worktree.ts";
+import { SESSION_MODES } from "./sessions/types.ts";
+import { isThinkingLevel } from "./core/constants.ts";
 
 const TOOL_NAME = "subagent";
 const SUPPORTED_KEYS = new Set([
@@ -78,6 +80,7 @@ const SUPPORTED_KEYS = new Set([
 	"onComplete",
 	"timeoutMs",
 	"model",
+	"session",
 	"tools",
 	"systemPrompt",
 	"skills",
@@ -132,6 +135,15 @@ const SPEED_SCHEMA = Type.Union(
 			'Provider speed tier for the child: "fast" or "ultrafast" passes the --fast / --ultrafast Pi flag, which an extension in the child must provide (e.g. OpenAI fast mode: service_tier priority / ultrafast on models that offer it; ultrafast only on gpt-6.2-sol). Runs out of process (auto picks headless; inline is refused). Costs more usage. Omit for the normal tier.',
 	},
 );
+const SESSION_SCHEMA = Type.Object({
+	mode: Type.Optional(Type.Union(SESSION_MODES.map((mode) => Type.Literal(mode)), { default: "fresh" })),
+	runId: Type.Optional(Type.String({ minLength: 1, description: "Previously returned runId to resume (resume only)." })),
+	keep: Type.Optional(Type.Boolean({ description: "Omitted = kept when the run is out-of-process; ordinary inline runs are not kept. true requires retention (auto selects headless). false is fresh-only and uses --no-session." })),
+}, {
+	additionalProperties: false,
+	description:
+		'Session continuity. fresh (default): new child; ordinary inline runs are not kept. Explicit keep:true requires retention (auto selects headless). resume: continue a finished run by runId with its original agent, model, tools and cwd; send only the new instruction as task. fork: branch this conversation up to its last completed turn; prompt-cache sharing is best effort (confirmed for Anthropic only); no agent/model/thinking/tools/systemPrompt/skills/extensions overrides; write a self-contained task (roleContext allowed). resume and fork need an out-of-process backend and no worktree.',
+});
 const SUBAGENT_TASK_SCHEMA = Type.Object({
 	agent: Type.Optional(Type.String({ minLength: 1 })),
 	task: Type.Optional(Type.String({ minLength: 1 })),
@@ -145,6 +157,7 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 	cwd: Type.Optional(Type.String({ minLength: 1 })),
 	timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
 	model: Type.Optional(Type.String({ minLength: 1 })),
+	session: Type.Optional(SESSION_SCHEMA),
 	thinking: Type.Optional(
 		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value))),
 	),
@@ -277,6 +290,25 @@ function parentSessionIdFromCtx(ctx: unknown): string | undefined {
 	}
 }
 
+function injectParentSessionContext(input: ResolveInput, ctx: unknown, pi: ExtensionAPI): void {
+	const id = parentSessionIdFromCtx(ctx);
+	if (id !== undefined) input.parentSessionId = id;
+	if (!isRecord(ctx)) return;
+	const manager = ctx.sessionManager;
+	if (isRecord(manager) && typeof manager.getSessionFile === "function") {
+		try {
+			const file = (manager.getSessionFile as () => unknown)();
+			if (typeof file === "string" && file.length > 0) input.parentSessionFile = file;
+		} catch { /* In-memory/older hosts cannot fork. */ }
+	}
+	if (isRecord(ctx.model) && typeof ctx.model.provider === "string" && typeof ctx.model.id === "string")
+		input.parentModel = `${ctx.model.provider}/${ctx.model.id}`;
+	try {
+		const level: unknown = ctx.thinkingLevel ?? (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined);
+		if (isThinkingLevel(level)) input.parentThinking = level;
+	} catch { /* Omit when the host does not expose thinking. */ }
+}
+
 function textResult(
 	payload: unknown,
 	isError: boolean,
@@ -311,6 +343,7 @@ async function compactResult(
 		failureKind: result.failureKind,
 		...(error === undefined ? {} : { error }),
 		runId: result.runId,
+		...(result.metadata.sessionId === undefined ? {} : { sessionId: result.metadata.sessionId }),
 		attemptId: result.attemptId,
 		...(result.taskId === undefined ? {} : { taskId: result.taskId }),
 		...(result.correlationId === undefined
@@ -1044,6 +1077,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 						"Optional Pi model pattern or provider/model id for model-backed subagents.",
 				}),
 			),
+			session: Type.Optional(SESSION_SCHEMA),
 			tools: Type.Optional(
 				Type.Array(Type.String({ minLength: 1 }), {
 					description:
@@ -1203,9 +1237,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 				const validation = validateResolveInput(params);
 				if (!validation.ok) return validationFailure(validation.failure);
 
-				const parentSessionId = parentSessionIdFromCtx(ctx);
-				if (parentSessionId !== undefined)
-					validation.input.parentSessionId = parentSessionId;
+				injectParentSessionContext(validation.input, ctx, pi);
 
 				// The effective cwd is the extension context's cwd, not the host
 				// process cwd. Pin it on the input before backend resolution so a
@@ -1330,14 +1362,21 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 								(error as { failureKind?: unknown }).failureKind === "validation"
 							? "validation"
 							: "internal";
+				const started = error as { startedRunIds?: string[]; startedResults?: ResultEnvelope[] } | null;
+				const results = started?.startedResults ?? [];
 				return textResult(
 					{
 						tool: TOOL_NAME,
 						status: "failed",
 						failureKind,
 						error: message,
+						...(results.length === 0 && !started?.startedRunIds?.length ? {} : {
+							runIds: started?.startedRunIds ?? results.map((result) => result.runId),
+							runs: await Promise.all(results.map((result) => compactResult(result, undefined, Math.floor(8192 / Math.max(1, results.length))))),
+						}),
 					},
 					true,
+					results.length === 0 ? undefined : { results },
 				);
 			}
 		},

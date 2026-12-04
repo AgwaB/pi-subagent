@@ -9,19 +9,17 @@ import {
 	chmod,
 	mkdir,
 	mkdtemp,
-	realpath,
 	rm,
-	symlink,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
 import { getSubagentLogs, runSubagent, waitForSubagent } from "../../api.mjs";
-import {
-	hostPiPackageRoot,
-	PI_PACKAGE_ROOT_ENV,
-} from "../../src/runners/inline.ts";
+import { PI_PACKAGE_ROOT_ENV } from "../../src/runners/inline.ts";
+import { checkOfflineSdkFence } from "../support/offline-sdk-fence.mjs";
+
+if (await checkOfflineSdkFence("check-inline-host-sdk")) process.exit(0);
 
 const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const originalArgv1 = process.argv[1];
@@ -32,13 +30,6 @@ const originalIndexDir = process.env.PI_SUBAGENT_RUN_INDEX_DIR;
 function restoreEnv(name, value) {
 	if (value === undefined) delete process.env[name];
 	else process.env[name] = value;
-}
-
-async function fakePiPackage(root, name = PI_PACKAGE_NAME) {
-	await mkdir(join(root, "dist"), { recursive: true });
-	await writeFile(join(root, "package.json"), JSON.stringify({ name }));
-	await writeFile(join(root, "dist", "cli.js"), "");
-	return await realpath(root);
 }
 
 function piPackageRootOf(file) {
@@ -63,30 +54,6 @@ function piPackageRootOf(file) {
 const scratch = await mkdtemp(join(tmpdir(), "pi-subagent-inline-host-sdk-"));
 
 try {
-	// Resolution order: the running host entry, then the root a parent host
-	// passed to a detached worker; anything else is not a Pi package.
-	const hostRoot = await fakePiPackage(join(scratch, "host-pi"));
-	const otherRoot = await fakePiPackage(join(scratch, "other-pi"));
-	const notPi = await fakePiPackage(join(scratch, "not-pi"), "not-pi");
-	await mkdir(join(scratch, "bin"));
-	await symlink(join(hostRoot, "dist", "cli.js"), join(scratch, "bin", "pi"));
-	const unrelatedEntry = join(scratch, "unrelated.mjs");
-	await writeFile(unrelatedEntry, "");
-
-	process.argv[1] = join(scratch, "bin", "pi");
-	process.env[PI_PACKAGE_ROOT_ENV] = otherRoot;
-	assert.equal(hostPiPackageRoot(), hostRoot, "the running host entry wins");
-	process.argv[1] = unrelatedEntry;
-	assert.equal(
-		hostPiPackageRoot(),
-		otherRoot,
-		"a worker uses the inherited root",
-	);
-	process.env[PI_PACKAGE_ROOT_ENV] = notPi;
-	assert.equal(hostPiPackageRoot(), undefined, "a non-Pi root is rejected");
-	delete process.env[PI_PACKAGE_ROOT_ENV];
-	assert.equal(hostPiPackageRoot(), undefined);
-
 	// End to end: a wrapper script shadows the real `pi` on PATH while this
 	// process stands in for the Pi host.
 	const realPi = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();

@@ -129,14 +129,15 @@ try {
 		cwd,
 		runId: stalePreparedRunId,
 		attemptId: "attempt_prepared_a",
-		input: { backend: "headless", task: "must not execute" },
+		// This check exercises run/attempt fencing independently of session leases.
+		input: { backend: "headless", task: "must not execute", session: { keep: false } },
 	});
 	await assert.rejects(
 		prepareSubagentExecution({
 			cwd,
 			runId: stalePreparedRunId,
 			attemptId: "attempt_prepared_b",
-			input: { backend: "headless", task: "successor" },
+			input: { backend: "headless", task: "successor", session: { keep: false } },
 		}),
 		/already has active attempt/u,
 		"a successor must not reserve authority while another attempt is active",
@@ -156,7 +157,7 @@ try {
 		cwd,
 		runId: stalePreparedRunId,
 		attemptId: "attempt_prepared_b",
-		input: { backend: "headless", task: "successor" },
+		input: { backend: "headless", task: "successor", session: { keep: false } },
 	});
 	await discardSubagentExecution(stalePreparedA);
 	const afterStaleDiscard = await readRunRecord({

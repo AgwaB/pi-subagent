@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, opendir, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 
 const indexDir = await mkdtemp(join(tmpdir(), "pi-subagent-locator-sweep-"));
 process.env.PI_SUBAGENT_RUN_INDEX_DIR = indexDir;
@@ -54,6 +55,20 @@ try {
 	process.env.PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS = "-1";
 	assert.equal(await pruneStaleRunLocators(), 0, "negative threshold disables the sweep");
 	delete process.env.PI_SUBAGENT_RUN_LOCATOR_PRUNE_AFTER_MS;
+
+	// F11: progress survives process restarts over a stable non-deletable prefix.
+	const rotatingIndex = join(indexDir, "rotating");
+	await mkdir(rotatingIndex);
+	for (let i = 0; i < 8; i += 1) await writeFile(join(rotatingIndex, `run_rotation_${i}.json`), "{}");
+	const order = [];
+	for await (const entry of await opendir(rotatingIndex)) order.push(entry.name);
+	const expired = join(rotatingIndex, order.at(-1));
+	const old = new Date(Date.now() - 45 * DAY);
+	await utimes(expired, old, old);
+	const module = new URL("../../src/orchestrate/run-ref.ts", import.meta.url).href;
+	for (let i = 0; i < 8; i += 1) execFileSync(process.execPath, ["--input-type=module", "-e", `import { pruneStaleRunLocators } from ${JSON.stringify(module)}; await pruneStaleRunLocators({maxEntries:2});`], { env: { ...process.env, PI_SUBAGENT_RUN_INDEX_DIR: rotatingIndex } });
+	await assert.rejects(() => stat(expired), { code: "ENOENT" });
+	for (const name of order.slice(0, -1)) await stat(join(rotatingIndex, name));
 } finally {
 	await rm(indexDir, { recursive: true, force: true });
 	await rm(cwd, { recursive: true, force: true });

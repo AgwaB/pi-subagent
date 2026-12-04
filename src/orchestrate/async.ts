@@ -17,14 +17,16 @@ import type {
 	ExecutionMode,
 	ResolveInput,
 	ResolvedBackend,
-	SubagentTaskInput,
 } from "../core/constants.ts";
-import { resolveBackend } from "../core/resolver.ts";
 import {
 	DEFAULT_PARALLEL_CONCURRENCY,
 	MAX_PARALLEL_CONCURRENCY,
 	MAX_PARALLEL_TASKS,
 	SubagentToolAuthorityError,
+	prepareSubagentSession,
+	discardPreparedSession,
+	prepareParallelTaskPlans,
+	discardParallelTaskPlans,
 	type ParallelRunResult,
 } from "./run.ts";
 import { writeRunLocator } from "./run-ref.ts";
@@ -32,11 +34,15 @@ import { readRunResult, waitForRun } from "./status.ts";
 import { captureProcessIdentity } from "../process-identity.ts";
 import { writeDurableWorkerPayload } from "../durable-worker-payload.ts";
 import { hostPiPackageRoot, PI_PACKAGE_ROOT_ENV } from "../runners/inline.ts";
+import { handoffSessionLease } from "../sessions/lease.ts";
+import { commitSessionReference } from "../sessions/continuity.ts";
+import type { SessionLaunch } from "../sessions/types.ts";
 
 export interface StartAsyncSubagentRunOptions {
 	input: ResolveInput;
 	cwd: string;
 	backend: ResolvedBackend;
+	sessionLaunch?: SessionLaunch;
 	signal?: AbortSignal;
 	runId?: string;
 	attemptId?: string;
@@ -55,32 +61,6 @@ function executionMode(input: ResolveInput): ExecutionMode {
 function parallelConcurrency(input: ResolveInput): number {
 	const requested = input.concurrency ?? DEFAULT_PARALLEL_CONCURRENCY;
 	return Math.max(1, Math.min(MAX_PARALLEL_CONCURRENCY, requested));
-}
-
-function mergeTaskInput(
-	parent: ResolveInput,
-	task: SubagentTaskInput,
-): ResolveInput {
-	return {
-		...parent,
-		...task,
-		tasks: undefined,
-		mode: "single",
-		workspace: parent.workspace,
-		worktree: parent.worktree,
-		worktreePolicy: parent.worktreePolicy,
-		concurrency: undefined,
-		failFast: undefined,
-		cancelSiblingsOnFailure: undefined,
-		asyncDependency: parent.asyncDependency,
-		runsDir: parent.runsDir,
-		correlationId: parent.correlationId,
-		parentSessionId: parent.parentSessionId,
-	};
-}
-
-function sandboxEnabled(input: ResolveInput): boolean {
-	return Boolean(input.sandbox);
 }
 
 function armCompletionMonitor(
@@ -152,21 +132,14 @@ export async function startAsyncParallelSubagentRuns(
 			);
 	}
 
-	const taskPlans = input.tasks.map((task, index) => {
-		const taskInput = mergeTaskInput(input, task);
-		const resolved = resolveBackend(taskInput);
-		if (resolved.status === "failed")
-			throw new SubagentToolAuthorityError(
-				`parallel tasks[${index}] backend resolution failed: ${resolved.error}`,
-			);
-		return { index, taskInput, backend: resolved.backend };
-	});
+	const taskPlans = await prepareParallelTaskPlans(input, cwd);
 	const concurrency = Math.min(parallelConcurrency(input), taskPlans.length);
 	const results: ResultEnvelope[] = new Array(taskPlans.length);
 	let nextIndex = 0;
 
 	async function worker(): Promise<void> {
 		while (true) {
+			if (signal?.aborted) return;
 			const index = nextIndex;
 			nextIndex += 1;
 			const plan = taskPlans[index];
@@ -175,15 +148,19 @@ export async function startAsyncParallelSubagentRuns(
 				input: plan.taskInput,
 				cwd: plan.taskInput.cwd ?? cwd,
 				backend: plan.backend,
+				runId: plan.runId,
+				sessionLaunch: plan.sessionLaunch,
 				signal,
 				onComplete,
 			});
+			plan.sessionLaunch = undefined;
 		}
 	}
 
 	const workers = await Promise.allSettled(
 		Array.from({ length: concurrency }, () => worker()),
 	);
+	await discardParallelTaskPlans(taskPlans);
 	const rejected = workers.find(
 		(workerResult): workerResult is PromiseRejectedResult =>
 			workerResult.status === "rejected",
@@ -214,7 +191,7 @@ export async function startAsyncParallelSubagentRuns(
 		concurrency,
 		totalTasks: input.tasks.length,
 		startedCount: completedResults.length,
-		skippedCount: 0,
+		skippedCount: taskPlans.length - completedResults.length,
 		failFastTriggered: false,
 	};
 }
@@ -232,6 +209,8 @@ export async function startAsyncSubagentRun(
 			"startAsyncSubagentRun handles one run; use startAsyncParallelSubagentRuns for parallel inputs.",
 		);
 	}
+	const { sessionLaunch } = await prepareSubagentSession({ input, cwd: options.cwd, backend: options.backend, runId, sessionLaunch: options.sessionLaunch });
+	try {
 	const dependency = input.asyncDependency ?? "unclassified";
 	const store = await createAttemptArtifactStore({
 		cwd: options.cwd,
@@ -243,6 +222,7 @@ export async function startAsyncSubagentRun(
 	const payload = await writeDurableWorkerPayload({
 		payloadPath,
 		input,
+		sessionLaunch,
 		cwd: options.cwd,
 		backend: options.backend,
 		runId,
@@ -259,12 +239,18 @@ export async function startAsyncSubagentRun(
 		startedAt,
 		completedAt: null,
 		workspace: { mode: "shared", cwd: options.cwd },
-		sandbox: { enabled: sandboxEnabled(input) },
+		sandbox: { enabled: Boolean(sessionLaunch.config.sandbox) },
 		exitCode: null,
 		signal: null,
 		artifacts: [workerRef],
 		correlationId: input.correlationId,
-		metadata: { contextLengthExceeded: false },
+		metadata: {
+			contextLengthExceeded: false,
+			...((sessionLaunch.session.id ?? input.sessionId) === undefined ? {} : { sessionId: sessionLaunch.session.id ?? input.sessionId }),
+			session: { ...sessionLaunch.session, requested: sessionLaunch.session.keep || input.sessionId !== undefined,
+				...(!sessionLaunch.session.keep && input.sessionId === undefined ? { disposition: sessionLaunch.session.reason === undefined ? "ephemeral" as const : "unavailable" as const } : {}),
+			},
+		},
 	});
 
 	await upsertRunAttempt({
@@ -293,20 +279,24 @@ export async function startAsyncSubagentRun(
 		dependency,
 		correlationId: input.correlationId,
 		parentSessionId: input.parentSessionId,
-		agent: input.agent,
-		model: input.model,
-		thinking: input.thinking,
+		session: sessionLaunch.session,
+		sessionConfig: sessionLaunch.config,
+		agent: sessionLaunch.config.agent,
+		model: sessionLaunch.config.model,
+		thinking: sessionLaunch.config.thinking,
 		speed: input.speed,
 		activeAttemptId: attemptId,
 		attempts: [],
 	});
 	await writeRunLocator({
+		session: sessionLaunch.session,
 		cwd: options.cwd,
 		runsDir: input.runsDir,
 		runId,
 		parentSessionId: input.parentSessionId,
 		correlationId: input.correlationId,
 	}).catch(() => undefined);
+	await commitSessionReference(sessionLaunch.session, { cwd: options.cwd, runsDir: input.runsDir, runId });
 	await appendRunEvent(
 		{ cwd: options.cwd, runsDir: input.runsDir, runId },
 		{
@@ -369,6 +359,8 @@ export async function startAsyncSubagentRun(
 				throw new Error(
 					"durable worker ownership metadata was not committed to the active attempt",
 				);
+			if (sessionLaunch.session.directory !== undefined && sessionLaunch.leaseToken !== undefined)
+				await handoffSessionLease(sessionLaunch.session.directory, sessionLaunch.leaseToken, identity);
 		} catch (error) {
 			try {
 				if (process.platform === "win32") child.kill("SIGKILL");
@@ -390,4 +382,8 @@ export async function startAsyncSubagentRun(
 
 	armCompletionMonitor({ ...options, runId, attemptId, mode, store });
 	return running;
+	} catch (error) {
+		await discardPreparedSession(sessionLaunch, runId);
+		throw error;
+	}
 }

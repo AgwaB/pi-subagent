@@ -999,7 +999,7 @@ async function loadRunFromLocator(
 			options.cache?.runs.delete(cacheKey);
 			if (
 				locatorOlderThanPruneThreshold(locator) &&
-				(await removeRunLocator(locator.runId))
+				(await removeRunLocator(locator.runId, { cleanupSession: false }))
 			) {
 				return { row: null, stale: false, invalid: false, pruned: true };
 			}

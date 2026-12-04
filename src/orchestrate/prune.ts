@@ -3,14 +3,15 @@ import { join, relative, resolve } from "node:path";
 
 import { readRunRecord, removeRunIfStill, runPaths } from "../artifacts/registry.ts";
 import type { RunRecord } from "../artifacts/registry.ts";
-import { STATUSES } from "../core/constants.ts";
+import { isFullyTerminalRunRecord } from "../artifacts/terminal.ts";
+export { isFullyTerminalRunRecord } from "../artifacts/terminal.ts";
 import { readRunLocator, removeRunLocator } from "./run-ref.ts";
+import { removeSessionReference } from "../sessions/continuity.ts";
+import { assertSessionLockHeld, isSessionDirectoryInRoot, sessionIsLeased, withSessionLock } from "../sessions/lease.ts";
 
 const DEFAULT_KEEP = 50;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SAFE_RUN_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
-const TERMINAL = new Set<string>(["completed", "failed", "cancelled"]);
-const KNOWN_STATUS = new Set<string>(STATUSES);
 
 export interface PruneSubagentRunsOptions {
 	cwd?: string;
@@ -48,6 +49,7 @@ export interface PruneSubagentRunsSummary {
 	/** Directories without a readable, well-formed run record; never deleted. */
 	skippedUnreadable: string[];
 	deleteErrors: Array<{ runId: string; message: string }>;
+	warnings: Array<{ runId: string; message: string }>;
 }
 
 function normalizeKeep(value: number | undefined): number {
@@ -62,48 +64,6 @@ function normalizeOlderThanDays(value: number | undefined): number | undefined {
 	if (!Number.isFinite(value) || value < 0)
 		throw new Error("olderThanDays must be a non-negative number.");
 	return value;
-}
-
-function requireStatus(value: unknown, what: string): string {
-	if (typeof value !== "string" || !KNOWN_STATUS.has(value))
-		throw new Error(`${what} has an unknown status ${JSON.stringify(value)}`);
-	return value;
-}
-
-/**
- * A run is prunable only when the record is well formed and the run and every
- * attempt/task carry a terminal status. Throws on anything malformed (missing
- * ids, unknown statuses, dangling active attempt, id mismatch) so the caller
- * classifies the directory as unreadable instead of guessing.
- */
-export function isFullyTerminalRunRecord(record: RunRecord, expectedRunId?: string): boolean {
-	if (typeof record !== "object" || record === null) throw new Error("run record is not an object");
-	if (typeof record.runId !== "string" || record.runId.length === 0)
-		throw new Error("run record has no runId");
-	if (expectedRunId !== undefined && record.runId !== expectedRunId)
-		throw new Error(`run record id ${record.runId} does not match directory ${expectedRunId}`);
-	const status = requireStatus(record.status, "run record");
-	if (!Array.isArray(record.attempts)) throw new Error("run record has no attempts array");
-	const attemptIds = new Set<string>();
-	let terminal = TERMINAL.has(status);
-	for (const attempt of record.attempts) {
-		if (typeof attempt?.attemptId !== "string" || attempt.attemptId.length === 0)
-			throw new Error("attempt record has no attemptId");
-		attemptIds.add(attempt.attemptId);
-		if (!TERMINAL.has(requireStatus(attempt.status, `attempt ${attempt.attemptId}`))) terminal = false;
-	}
-	for (const task of record.tasks ?? []) {
-		if (typeof task?.taskId !== "string" || task.taskId.length === 0)
-			throw new Error("task record has no taskId");
-		if (!TERMINAL.has(requireStatus(task.status, `task ${task.taskId}`))) terminal = false;
-	}
-	if (
-		record.activeAttemptId !== null &&
-		record.activeAttemptId !== undefined &&
-		!attemptIds.has(record.activeAttemptId)
-	)
-		throw new Error(`run record activeAttemptId ${record.activeAttemptId} is not an attempt`);
-	return terminal;
 }
 
 function recordUpdatedAt(record: RunRecord): { updatedAt: string; updatedMs: number } {
@@ -146,7 +106,7 @@ async function removeLocatorIfOwned(
 		resolve(locator.cwd, locator.runsDir ?? ".pi/agent/runs"),
 	).catch(() => resolve(locatorCwd, locator.runsDir ?? ".pi/agent/runs"));
 	if (locatorCwd !== cwd || locatorRunsDir !== runsDir) return;
-	await removeRunLocator(runId);
+	await removeRunLocator(runId, { cleanupSession: false });
 }
 
 /**
@@ -215,6 +175,7 @@ export async function pruneSubagentRuns(
 			skippedActive: [],
 			skippedUnreadable: [],
 			deleteErrors: [],
+			warnings: [],
 		};
 	// All further work uses physical paths so no symlink is followed.
 	const cwd = physical.physicalCwd;
@@ -240,7 +201,8 @@ export async function pruneSubagentRuns(
 				skippedUnreadable.push(runId);
 				continue;
 			}
-			if (!isFullyTerminalRunRecord(record, runId)) {
+			if (!isFullyTerminalRunRecord(record, runId) ||
+				(record.session?.directory !== undefined && isSessionDirectoryInRoot(record.session.directory) && await sessionIsLeased(record.session.directory))) {
 				skippedActive.push(runId);
 				continue;
 			}
@@ -267,6 +229,7 @@ export async function pruneSubagentRuns(
 
 	const deletedRunIds: string[] = [];
 	const deleteErrors: Array<{ runId: string; message: string }> = [];
+	const warnings: Array<{ runId: string; message: string }> = [];
 	let deletedBytes = 0;
 	if (options.yes === true) {
 		for (const candidate of selected) {
@@ -276,7 +239,14 @@ export async function pruneSubagentRuns(
 					deleteErrors.push({ runId: candidate.runId, message: "run directory changed since scan; skipped" });
 					continue;
 				}
-				const outcome = await removeRunIfStill(
+				const selectedRecord = await readRunRecord(ref(candidate.runId));
+				const recordedSession = selectedRecord?.session;
+				const foreign = recordedSession?.directory !== undefined && !isSessionDirectoryInRoot(recordedSession.directory);
+				if (foreign) warnings.push({ runId: candidate.runId, message: "Skipped session cleanup: recorded directory is outside the current session root." });
+				const session = foreign ? undefined : recordedSession;
+				const remove = async () => {
+				if (session?.directory !== undefined && await sessionIsLeased(session.directory)) return "changed" as const;
+				return await removeRunIfStill(
 					ref(candidate.runId),
 					(record) => {
 						try {
@@ -289,11 +259,19 @@ export async function pruneSubagentRuns(
 						// Exact generation check: a record touched since the scan is
 						// not the one that was selected.
 						expectedUpdatedAt: candidate.updatedAt,
+						beforeRemove: async () => {
+							if (session?.directory !== undefined) await assertSessionLockHeld(session.directory);
+						},
 						// Locator cleanup runs under the same lock, and only for a
 						// locator that predates this prune.
-						afterRemove: () => removeLocatorIfOwned(candidate.runId, cwd, runsDir, scanStartedAt),
+						afterRemove: async () => {
+							await removeSessionReference(session, candidate.runId);
+							await removeLocatorIfOwned(candidate.runId, cwd, runsDir, scanStartedAt);
+						},
 					},
 				);
+				};
+				const outcome = session?.directory === undefined ? await remove() : await withSessionLock(session.directory, remove);
 				if (outcome !== "removed") {
 					deleteErrors.push({ runId: candidate.runId, message: `run ${outcome} since scan; skipped` });
 					continue;
@@ -320,6 +298,7 @@ export async function pruneSubagentRuns(
 		skippedActive,
 		skippedUnreadable,
 		deleteErrors,
+		warnings,
 	};
 }
 
@@ -348,6 +327,7 @@ export function formatPruneSubagentRunsSummary(summary: PruneSubagentRunsSummary
 		lines.push(`Skipped non-terminal runs: ${summary.skippedActive.length} (reconcile stale ones first)`);
 	if (summary.skippedUnreadable.length > 0)
 		lines.push(`Skipped unreadable run directories: ${summary.skippedUnreadable.length}`);
+	for (const warning of summary.warnings) lines.push(`  warning ${warning.runId}: ${warning.message}`);
 	for (const failure of summary.deleteErrors) lines.push(`  ! ${failure.runId}: ${failure.message}`);
 	if (summary.status === "dry-run" && summary.selected.length > 0)
 		lines.push("Re-run with yes: true to delete.");

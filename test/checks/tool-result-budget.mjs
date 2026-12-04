@@ -328,7 +328,7 @@ try {
 	}
 
 	// --- argv wiring: budget adds the extension, off/invalid stays identical ---
-	const baseArgvOptions = { agent: "argv-worker", task: "inspect argv" };
+	const baseArgvOptions = { agent: "argv-worker", task: "inspect argv", runId: "run_budget_argv" };
 	const plainArgv = buildPiArgv(baseArgvOptions);
 	assert.deepEqual(
 		buildPiArgv({ ...baseArgvOptions, toolResultBudget: { maxTotalChars: -1 } }),

@@ -1,3 +1,4 @@
+import type { SessionMode } from "../sessions/types.ts";
 import type {
 	FailureKind,
 	ResolvedBackend,
@@ -96,9 +97,17 @@ export type ResultSessionReason =
 	| "session_store_error";
 
 export interface ResultSessionMetadata {
+	mode?: SessionMode;
+	keep?: boolean;
+	directory?: string;
+	file?: string;
+	resumedFrom?: string;
+	forkedFrom?: string;
+	forkSnapshot?: string;
 	id?: string;
 	requested: boolean;
-	disposition: ResultSessionDisposition;
+	/** Absent while a pending launch has not confirmed creation/attachment. */
+	disposition?: ResultSessionDisposition;
 	reason?: ResultSessionReason;
 }
 

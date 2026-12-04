@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { BACKENDS, FAILURE_KINDS, STATUSES } from "../../src/core/constants.ts";
 import { resolveBackend } from "../../src/core/resolver.ts";
+import { readPreferences, writePreferences } from "../../src/preferences.ts";
+import { readFile, writeFile, rm } from "node:fs/promises";
 
 assert.deepEqual([...BACKENDS], ["inline", "headless", "tmux", "auto"]);
 assert.ok(STATUSES.includes("completed"));
@@ -9,8 +11,13 @@ assert.ok(FAILURE_KINDS.includes("validation"));
 
 const cases = [
   {
-    name: "omitted backend auto-selects inline for normal model runs",
+    name: "omitted backend preserves the inline default",
     input: { agent: "worker", task: "inspect" },
+    expected: { backend: "inline", status: "completed" },
+  },
+  {
+    name: "fresh keep:false preserves the ephemeral inline auto path",
+    input: { agent: "worker", task: "inspect", session: { keep: false } },
     expected: { backend: "inline", status: "completed" },
   },
   {
@@ -67,12 +74,12 @@ const cases = [
     expected: { backend: "headless", status: "completed" },
   },
   {
-    name: "auto with the process cwd stays inline",
+    name: "auto with the process cwd remains inline",
     input: { cwd: process.cwd(), agent: "worker", task: "inspect" },
     expected: { backend: "inline", status: "completed" },
   },
   {
-    name: "auto with worktreePolicy never stays inline",
+    name: "auto with worktreePolicy never remains inline",
     input: { worktreePolicy: "never", agent: "worker", task: "inspect" },
     expected: { backend: "inline", status: "completed" },
   },
@@ -94,6 +101,13 @@ const cases = [
   },
 ];
 
+for (const session of [{ keep: true }, { mode: "resume", runId: "run_source" }, { mode: "fork" }]) {
+  cases.push({ name: `explicit session need ${JSON.stringify(session)}`, input: { task: "inspect", session }, expected: { backend: "headless", status: "completed" } });
+  cases.push({ name: `parallel session need ${JSON.stringify(session)}`, input: { tasks: [{ task: "ordinary" }, { task: "inspect", session }] }, expected: { backend: "headless", status: "completed" } });
+}
+cases.push({ name: "all parallel keep:false stays inline", input: { tasks: [{ task: "one", session: { keep: false } }, { task: "two", session: { keep: false } }] }, expected: { backend: "inline", status: "completed" } });
+cases.push({ name: "ordinary parallel stays inline", input: { tasks: [{ task: "one" }, { task: "two" }] }, expected: { backend: "inline", status: "completed" } });
+
 for (const testCase of cases) {
   const actual = resolveBackend(testCase.input);
   for (const [key, value] of Object.entries(testCase.expected)) {
@@ -101,6 +115,29 @@ for (const testCase of cases) {
   }
   if (testCase.errorIncludes) {
     assert.ok((actual.error ?? "").includes(testCase.errorIncludes), testCase.name);
+  }
+}
+
+// Preferences are a fallback, never an override of an explicit backend or an auto rule.
+{
+  const path = process.env.PI_SUBAGENT_PREFERENCES_PATH;
+  const before = await readFile(path).catch(() => undefined);
+  try {
+    for (const defaultBackend of ["inline", "headless", "tmux"]) {
+      writePreferences({ widget: false, defaultBackend });
+      assert.deepEqual(readPreferences(), { widget: false, defaultBackend });
+      assert.equal(resolveBackend({ task: "inspect" }).backend, defaultBackend);
+      assert.equal(resolveBackend({ tasks: [{ task: "one", session: { keep: false } }] }).backend, defaultBackend);
+      assert.equal(resolveBackend({ backend: "headless", task: "inspect" }).backend, "headless");
+      assert.equal(resolveBackend({ visible: true }).backend, "tmux");
+      for (const input of [{ sandbox: true }, { speed: "fast" }, { worktree: true }, { cwd: "/foreign-cwd" }, { session: { keep: true } }])
+        assert.equal(resolveBackend(input).backend, "headless");
+    }
+    await writeFile(path, JSON.stringify({ defaultBackend: "invalid", widget: true }));
+    assert.deepEqual(readPreferences(), { widget: true });
+    assert.equal(resolveBackend({ task: "inspect" }).backend, "inline");
+  } finally {
+    if (before === undefined) await rm(path, { force: true }); else await writeFile(path, before);
   }
 }
 
@@ -122,7 +159,7 @@ for (const testCase of cases) {
     // Provider-free: a validation failure after backend resolution still reports the resolved backend.
     const foreign = await registeredTool.execute(
       "resolver-foreign-ctx",
-      { agent: "worker", task: "inspect", tools: ["definitely-not-a-tool"], model: "pi-subagent-missing/provider" },
+      { agent: "worker", task: "inspect", session: { keep: false }, tools: ["definitely-not-a-tool"], model: "pi-subagent-missing/provider" },
       new AbortController().signal,
       () => undefined,
       { cwd: foreignCwd },
@@ -130,12 +167,12 @@ for (const testCase of cases) {
     assert.equal(foreign.details?.resolved?.backend, "headless", `foreign ctx.cwd without an explicit cwd must not resolve inline: ${JSON.stringify(foreign.details?.resolved)}`);
     const local = await registeredTool.execute(
       "resolver-local-ctx",
-      { agent: "worker", task: "inspect", tools: ["definitely-not-a-tool"], model: "pi-subagent-missing/provider" },
+      { agent: "worker", task: "inspect", session: { keep: false }, tools: ["definitely-not-a-tool"], model: "pi-subagent-missing/provider" },
       new AbortController().signal,
       () => undefined,
       { cwd: process.cwd() },
     );
-    assert.equal(local.details?.resolved?.backend, "inline", "a context cwd equal to the process cwd keeps the inline default");
+    assert.equal(local.details?.resolved?.backend, "inline", "a context cwd equal to the process cwd keeps the ephemeral inline path");
   } finally {
     await rm(foreignCwd, { recursive: true, force: true });
   }

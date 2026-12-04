@@ -27,6 +27,9 @@ import type {
 	ResultWorkspace,
 } from "./result.ts";
 
+import type { RunSessionMetadata, SessionExecutionConfig } from "../sessions/types.ts";
+import { persistSessionConfig } from "../sessions/config.ts";
+
 const DEFAULT_RUNS_DIR = ".pi/agent/runs";
 /** Hidden directory under a runs dir that holds per-run lock directories. */
 export const RUN_LOCKS_DIR = ".locks";
@@ -120,6 +123,8 @@ export interface RunAttemptRecord {
 }
 
 export interface RunRecord {
+	session?: RunSessionMetadata;
+	sessionConfig?: SessionExecutionConfig;
 	schemaVersion: typeof RUN_RECORD_SCHEMA_VERSION;
 	runId: string;
 	correlationId?: string;
@@ -186,6 +191,8 @@ export interface RunPaths {
 }
 
 export interface BeginRunOptions extends RunRef {
+	session?: RunSessionMetadata;
+	sessionConfig?: SessionExecutionConfig;
 	mode: ExecutionMode;
 	backend?: ResolvedBackend;
 	startedAt?: Date | string;
@@ -481,7 +488,9 @@ export function relativeRunEventsPath(ref: RunRef): string {
 async function readRecordPath(paths: RunPaths): Promise<RunRecord | null> {
 	try {
 		const parsed = JSON.parse(await readFile(paths.runJsonPath, "utf8"));
-		return isRunRecord(parsed) ? parsed : coerceV1Record(parsed, paths);
+		const record = isRunRecord(parsed) ? parsed : coerceV1Record(parsed, paths);
+		if (record === null) throw new Error("run record has an unrecognized shape");
+		return record;
 	} catch (error) {
 		if (
 			error &&
@@ -548,6 +557,7 @@ export async function removeRunIfStill(
 	isRemovable: (record: RunRecord) => boolean,
 	options: {
 		expectedUpdatedAt?: string;
+		beforeRemove?: () => Promise<void>;
 		afterRemove?: () => Promise<void>;
 	} = {},
 ): Promise<"removed" | "changed" | "missing"> {
@@ -568,6 +578,7 @@ export async function removeRunIfStill(
 			return "changed" as const;
 		const info = await lstat(paths.runDir);
 		if (!info.isDirectory()) return "changed" as const;
+		await options.beforeRemove?.();
 		await rename(paths.runDir, tombstone);
 		await rm(tombstone, { recursive: true, force: true });
 		await options.afterRemove?.();
@@ -594,6 +605,18 @@ async function withRunMutation<T>(
 
 export async function readRunRecord(ref: RunRef): Promise<RunRecord | null> {
 	return await readRecordPath(runPaths(ref));
+}
+
+export async function withRunRecordLock<T>(ref: RunRef, fn: (record: RunRecord | null) => Promise<T>): Promise<T> {
+	const paths = runPaths(ref);
+	return await withFileLock(paths.lockPath, async () => await fn(await readRecordPath(paths)));
+}
+
+export async function setRunSession(ref: RunRef, session: RunSessionMetadata, sessionConfig: SessionExecutionConfig): Promise<void> {
+	await withRunMutation(ref, async (existing) => {
+		if (existing === null) throw new Error("cannot attach a session to a missing run");
+		return { record: { ...existing, session, sessionConfig: await persistSessionConfig(session, sessionConfig), updatedAt: new Date().toISOString() }, value: undefined };
+	});
 }
 
 function normalizeAttemptSeed(
@@ -653,6 +676,7 @@ export async function beginRunRecord(
 	options: BeginRunOptions,
 ): Promise<RunRecord> {
 	const now = toIso(options.startedAt);
+	const sessionConfig = await persistSessionConfig(options.session, options.sessionConfig);
 	return await withRunMutation(options, async (existing, paths) => {
 		const nextAttempts = [
 			...(options.attempts ?? []),
@@ -687,6 +711,8 @@ export async function beginRunRecord(
 				? {
 						schemaVersion: RUN_RECORD_SCHEMA_VERSION,
 						runId: options.runId,
+						...(options.session === undefined ? {} : { session: options.session }),
+						...(sessionConfig === undefined ? {} : { sessionConfig }),
 						...(options.correlationId === undefined
 							? {}
 							: { correlationId: options.correlationId }),
@@ -724,6 +750,8 @@ export async function beginRunRecord(
 							? { agent: options.agent }
 							: {}),
 						...displayLaunchFields(existing, options),
+						...(options.session === undefined ? {} : { session: options.session }),
+						...(options.session === undefined ? {} : { sessionConfig }),
 						mode: existing.mode ?? options.mode,
 						backend: existing.backend ?? options.backend,
 						dependency: existing.dependency ?? options.dependency ?? null,

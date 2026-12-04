@@ -95,6 +95,11 @@ export function supportsExplicitExtensionIsolation(): true {
 	return true;
 }
 
+/** Whether this engine accepts `session` (fresh+keep, resume by runId, cache-sharing fork). */
+export function supportsSessionContinuity(): true {
+	return true;
+}
+
 export type GetSubagentStatusOptions = RunStatusRef;
 export type GetSubagentLogsOptions = RunStatusRef;
 export type WaitForSubagentOptions = WaitForRunOptions;
@@ -116,11 +121,18 @@ export interface RecordSubagentChildEventOptions extends RunStatusRef {
 export class SubagentValidationError extends Error {
 	readonly failureKind = "validation" as const;
 	readonly backend?: ResolvedBackend;
+	/** Durable siblings already launched before this validation refusal. */
+	readonly startedRunIds?: string[];
+	readonly startedResults?: ResultEnvelope[];
 
-	constructor(message: string, backend?: ResolvedBackend) {
+	constructor(message: string, backend?: ResolvedBackend, startedResults?: ResultEnvelope[]) {
 		super(message);
 		this.name = "SubagentValidationError";
 		this.backend = backend;
+		if (startedResults !== undefined) {
+			this.startedResults = startedResults;
+			this.startedRunIds = startedResults.map((result) => result.runId);
+		}
 	}
 }
 
@@ -301,6 +313,8 @@ export async function runSubagent(
 		) {
 			throw new SubagentValidationError(
 				error instanceof Error ? error.message : String(error),
+				backend,
+				(error as { startedResults?: ResultEnvelope[] }).startedResults,
 			);
 		}
 		throw error;
@@ -395,6 +409,7 @@ export type {
 	Status,
 	SubagentTaskInput,
 } from "./core/constants.ts";
+export type { SessionInput, SessionMode, RunSessionMetadata } from "./sessions/types.ts";
 export type { InterruptRunResult } from "./orchestrate/interrupt.ts";
 export type { ReconcileSubagentRunResult } from "./orchestrate/reconcile.ts";
 export type { ParallelRunResult } from "./orchestrate/run.ts";

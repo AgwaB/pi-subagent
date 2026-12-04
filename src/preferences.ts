@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 export interface SubagentPreferences {
 	/** Show the below-editor activity widget. Default true. */
 	widget?: boolean;
+	/** Fallback for auto after visibility, sandbox, speed, isolation and session needs. */
+	defaultBackend?: "inline" | "headless" | "tmux";
 }
 
 export function preferencesPath(): string {
@@ -19,8 +21,11 @@ export function readPreferences(): SubagentPreferences {
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(preferencesPath(), "utf8"));
 		if (typeof parsed !== "object" || parsed === null) return {};
-		const widget = (parsed as { widget?: unknown }).widget;
-		return typeof widget === "boolean" ? { widget } : {};
+		const { widget, defaultBackend } = parsed as { widget?: unknown; defaultBackend?: unknown };
+		return {
+			...(typeof widget === "boolean" ? { widget } : {}),
+			...(defaultBackend === "inline" || defaultBackend === "headless" || defaultBackend === "tmux" ? { defaultBackend } : {}),
+		};
 	} catch {
 		return {};
 	}

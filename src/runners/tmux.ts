@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	createAttemptArtifactStore,
+	createRunId,
 	type ArtifactRef,
 	type ResultEnvelope,
 } from "../artifacts/index.ts";
@@ -50,8 +51,11 @@ import {
 	resolvePiJsonOutcome,
 	resultMetadataFromParse,
 	resultSessionMetadata,
+	runnerSessionLaunch,
 	type RunHeadlessModelOptions,
 } from "./headless-model.ts";
+
+import { sessionResultMetadata } from "../sessions/continuity.ts";
 
 const POLL_INTERVAL_MS = 100;
 const TMUX_LAUNCH_TIMEOUT_MS = 10_000;
@@ -70,6 +74,7 @@ interface RunTmuxProcessOptions {
 	workspace?: Partial<ResultWorkspace>;
 	childEnv?: NodeJS.ProcessEnv;
 	onTmuxStart?: RunHeadlessModelOptions["onTmuxStart"];
+	sessionLaunch?: RunHeadlessModelOptions["sessionLaunch"];
 }
 
 export type RunTmuxModelOptions = RunHeadlessModelOptions;
@@ -686,7 +691,7 @@ async function runTmuxProcess(options: RunTmuxProcessOptions): Promise<{
 				{
 					sandbox: options.sandbox,
 					cwd,
-					writablePaths: [store.taskDir],
+					writablePaths: [store.taskDir, ...(options.sessionLaunch?.session.directory === undefined ? [] : [options.sessionLaunch.session.directory])],
 					allowPty: true,
 					signal: options.signal,
 				},
@@ -765,12 +770,16 @@ export async function runTmuxModel(
 		throw new Error("task must be a non-empty string.");
 	}
 
-	const sessionMetadata = await resultSessionMetadata(
-		resolve(options.cwd ?? process.cwd()),
-		options.sessionId,
-	);
+	const legacySessionMetadata = options.sessionId === undefined ? undefined
+		: await resultSessionMetadata(resolve(options.cwd ?? process.cwd()), options.sessionId);
+	const runId = options.runId ?? createRunId();
+	const sessionLaunch = runnerSessionLaunch(options, runId);
+	options = { ...options, runId, sessionLaunch };
+	if (sessionLaunch.session.keep && sessionLaunch.session.directory !== undefined)
+		await mkdir(sessionLaunch.session.directory, { recursive: true, mode: 0o700 });
 	const { result, store, cwd, artifactCwd, startedAt, failure, stderr } =
 		await runTmuxProcess({ ...options, argv: buildPiArgv(options) });
+	const sessionMetadata = legacySessionMetadata ?? await sessionResultMetadata(sessionLaunch.session);
 	if (result === null) {
 		const artifacts: ArtifactRef[] = [
 			await store.writeTextArtifact("stderr", stderr ?? ""),
