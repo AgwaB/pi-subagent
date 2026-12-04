@@ -177,6 +177,7 @@ jobs:
         run: |
           npm run check:scripts
           npm run check:static
+          npm run check:sdk-local
           npm pack --dry-run --json
 
       - name: Push release commit and tag

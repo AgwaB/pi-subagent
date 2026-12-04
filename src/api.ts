@@ -29,6 +29,7 @@ import {
 	type ReconcileSubagentRunResult,
 } from "./orchestrate/reconcile.ts";
 import { resolveRunRef } from "./orchestrate/run-ref.ts";
+import { applyResumeSourceCwd } from "./sessions/continuity.ts";
 import {
 	runParallelSubagentTasks,
 	runSubagentTask,
@@ -247,12 +248,12 @@ function validateRunnableInput(
 	}
 }
 
-function validateRunOptions(options: RunSubagentOptions): {
+async function validateRunOptions(options: RunSubagentOptions): Promise<{
 	input: ResolveInput;
 	cwd: string;
 	backend: ResolvedBackend;
 	signal?: AbortSignal;
-} {
+}> {
 	const { signal, parentSessionId, ...rawInput } = options;
 	const validation = validateResolveInput(rawInput);
 	if (!validation.ok) {
@@ -271,6 +272,8 @@ function validateRunOptions(options: RunSubagentOptions): {
 			);
 		validation.input.parentSessionId = parentSessionId;
 	}
+	// An omitted cwd on resume continues in the source run's recorded cwd.
+	await applyResumeSourceCwd(validation.input, process.cwd());
 
 	const resolved = resolveBackend(validation.input);
 	if (resolved.status === "failed") {
@@ -285,7 +288,7 @@ function validateRunOptions(options: RunSubagentOptions): {
 export async function runSubagent(
 	options: RunSubagentOptions,
 ): Promise<RunSubagentResult> {
-	const { input, cwd, backend, signal } = validateRunOptions(options);
+	const { input, cwd, backend, signal } = await validateRunOptions(options);
 	await assertProjectAgentApproval(input, cwd);
 
 	try {

@@ -82,7 +82,20 @@ try {
 	for (const override of [{ agent: "different" }, { model: "fake/changed" }, { thinking: "high" }, { tools: ["write"] }]) {
 		await assert.rejects(() => runSubagent({ cwd, task: "inspect", ...override, session: { mode: "resume", runId: fresh.runId } }), /must reuse the original/);
 	}
-	await assert.rejects(() => runSubagent({ cwd: root, task: "inspect", session: { mode: "resume", runId: fresh.runId } }), /cwd mismatch/);
+	await assert.rejects(() => runSubagent({ cwd: root, task: "inspect", session: { mode: "resume", runId: fresh.runId } }), (error) => /cwd mismatch/.test(error.message) && error.message.includes(cwd));
+	// H2: an omitted cwd resumes in the source run's recorded cwd, not the process cwd.
+	assert.notEqual(process.cwd(), cwd);
+	const omittedCwd = await runSubagent({ task: "Resume without cwd", session: { mode: "resume", runId: chain.runId } });
+	assert.equal(omittedCwd.status, "completed");
+	assert.equal(flag((await last()).args, "--session"), initial.file);
+	assert.equal((await readRecord(omittedCwd)).sessionConfig.cwd, cwd);
+	const omittedParallel = await runSubagent({ tasks: [{ task: "Parallel resume without cwd", session: { mode: "resume", runId: omittedCwd.runId } }] });
+	assert.equal(omittedParallel.results[0].status, "completed");
+	assert.equal((await readRecord(omittedParallel.results[0])).session.resumedFrom, omittedCwd.runId);
+	// Code-API legacy per-task sessionId keeps its runner behavior.
+	const legacyTask = await runSubagent({ cwd, tasks: [{ task: "legacy task session", sessionId: "legacy-task-session" }] });
+	assert.equal(legacyTask.results[0].status, "completed");
+	assert.equal(flag((await last()).args, "--session-id"), "legacy-task-session");
 	await assert.rejects(() => runSubagent({ cwd, task: "inspect", session: { mode: "resume", runId: "run_missing" } }), /not found/);
 	const ephemeral = await runSubagent({ cwd, backend: "headless", task: "do not save", session: { keep: false } });
 	assert.equal((await last()).args.includes("--no-session"), true);
@@ -170,6 +183,31 @@ try {
 	assert.equal(compact.sessionId, compact.runId);
 	assert.equal(flag((await last()).args, "--model"), "fake/live");
 	assert.equal(flag((await last()).args, "--thinking"), "max");
+
+	// H2 on the tool path: an omitted cwd ignores the host context cwd; an explicit cwd must match.
+	const hostCtx = { cwd: root };
+	const toolOmitted = await tool.execute("resume-omitted-cwd", { task: "tool resume without cwd", session: { mode: "resume", runId: fresh.runId } }, undefined, undefined, hostCtx);
+	assert.equal(toolOmitted.isError, false, toolOmitted.content[0].text);
+	assert.equal(flag((await last()).args, "--session"), initial.file);
+	const toolOmittedRun = JSON.parse(toolOmitted.content[0].text).runId;
+	assert.equal((await readRunRecord({ cwd, runId: toolOmittedRun })).sessionConfig.cwd, cwd);
+	const toolSame = await tool.execute("resume-same-cwd", { task: "tool resume same cwd", cwd, session: { mode: "resume", runId: toolOmittedRun } }, undefined, undefined, hostCtx);
+	assert.equal(toolSame.isError, false, toolSame.content[0].text);
+	const beforeToolDifferent = (await entries()).length;
+	const toolDifferent = await tool.execute("resume-different-cwd", { task: "tool resume other cwd", cwd: root, session: { mode: "resume", runId: toolOmittedRun } }, undefined, undefined, { cwd });
+	assert.equal(toolDifferent.isError, true);
+	assert.match(toolDifferent.content[0].text, /cwd mismatch/);
+	assert.ok(toolDifferent.content[0].text.includes(cwd), toolDifferent.content[0].text);
+	assert.equal((await entries()).length, beforeToolDifferent);
+
+	// H3: legacy per-task sessionId (and other unadvertised task keys) is code-API only.
+	for (const extra of [{ sessionId: "model-chosen-session" }, { notAnOption: true }]) {
+		const beforeTaskKey = (await entries()).length;
+		const refusedTask = await tool.execute("task-session-id", { backend: "headless", tasks: [{ task: "inspect", ...extra }] }, undefined, undefined, { cwd });
+		assert.equal(refusedTask.isError, true);
+		assert.match(refusedTask.content[0].text, new RegExp(`unsupported subagent option\\(s\\) in tasks\\[0\\]: \\\\"${Object.keys(extra)[0]}\\\\"`));
+		assert.equal((await entries()).length, beforeTaskKey, "no child launched");
+	}
 
 	// Live leases exclude both synchronous and durable follow-ups of a terminal source.
 	const beforeConcurrent = (await entries()).length;

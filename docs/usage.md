@@ -345,7 +345,7 @@ Rules:
 
 - `runId` is only for resume; `keep: false` is only for fresh. A resume refuses overrides of the original agent, model, thinking, tools, system prompt, skills, extensions or speed; repeating either the original model selector or its observed provider/model identity is accepted. A fork refuses `agent`, `model`, `thinking`, `tools`, `systemPrompt`, `skills`, `extensions`, `noExtensions`, `speed` and `toolResultBudget`; use `roleContext` for task-local instructions.
 - resume and fork need an out-of-process backend (headless or tmux) and no worktree. `auto` picks headless for resume, fork or explicit `keep: true` (including any parallel task). Explicit inline with any of those is a validation error. Omitted `keep` does not change backend selection; an inline run is simply ephemeral, as its metadata reports.
-- resume requires a terminal source run whose kept session file still exists, in the same cwd. Fork requires a persisted parent session (`--no-session` parents cannot fork) in the same cwd. The Pi tool injects the parent session file, model and thinking level automatically; code API callers pass `parentSessionFile`.
+- resume requires a terminal source run whose kept session file still exists. Omit `cwd` to resume in the source run's recorded cwd (on the Pi tool path this ignores the host context cwd); an explicit `cwd` must match it, and a mismatch names the expected cwd. Fork requires a persisted parent session (`--no-session` parents cannot fork) in the same cwd. The Pi tool injects the parent session file, model and thinking level automatically; code API callers pass `parentSessionFile`.
 - One run at a time per session: an exclusive lease (`.lease.json`) refuses a concurrent resume. A stale lease is reclaimed only when its owner and tracked children are proven dead; after the owner relinquishes cleanup, only the children need to be proven dead. The short mutation mutex has a finite, heartbeating stale timeout for crash recovery.
 - Retention follows run pruning and locator expiry: a kept session lives until the last referencing run is pruned or its locator passes the prune threshold (default 30 days), never while the run is active or the session is leased. Locator expiry can delete the session while run records remain; a later resume then reports an expired/unavailable kept session.
 - Results expose `sessionId` and `metadata.session` (`mode`, `keep`, `file`, `resumedFrom`/`forkedFrom`, `disposition`). Pending async results report known provenance but omit unconfirmed creation/attachment disposition.
@@ -358,7 +358,7 @@ Rules:
 { "task": "Draft unit tests for the parser change we just discussed.", "session": { "mode": "fork" } }
 ```
 
-Legacy code-API `sessionId` is independent of `session`: it still passes only `--session-id <id>`, using Pi's cwd session folder and the historical `created`/`resumed` disposition lookup. It does not create an engine session directory, lease or reference, and cannot be combined with `session`. It is not a model-tool argument.
+Legacy code-API `sessionId` is independent of `session`: it still passes only `--session-id <id>`, using Pi's cwd session folder and the historical `created`/`resumed` disposition lookup. It does not create an engine session directory, lease or reference, and cannot be combined with `session`. It is not a model-tool argument: the Pi tool refuses `sessionId` both top-level and in `tasks[i]` (as it refuses any per-task key outside the tool schema) with a validation error.
 
 Known continuity limitations:
 

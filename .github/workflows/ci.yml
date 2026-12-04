@@ -25,3 +25,5 @@ jobs:
       - run: npm ci --legacy-peer-deps
       - name: Validate (static checks; model-backed scenarios skip without credentials)
         run: npm run validate
+      - name: Installed SDK checks (provider-free)
+        run: npm run check:sdk-local

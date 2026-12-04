@@ -23,6 +23,14 @@ for (const required of [
 ])
 	assert.ok(workflow.includes(required), `publish workflow missing ${required}`);
 
+// check:static stays offline; the provider-free installed-SDK checks run as separate CI steps.
+const ci = await readFile(".github/workflows/ci.yml", "utf8");
+assert.ok(ci.includes("run: npm run check:sdk-local"), "CI runs check:sdk-local");
+assert.ok(
+	workflow.includes("          npm run check:static\n          npm run check:sdk-local\n"),
+	"already-published validation runs check:sdk-local",
+);
+
 const npmJob = workflow.indexOf("  npm:");
 const artifactInstall = workflow.indexOf(
 	"      - name: Install verified Darwin helper artifact",
