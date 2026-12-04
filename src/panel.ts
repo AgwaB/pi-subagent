@@ -26,6 +26,7 @@ import { DURABLE_WORKER_TASK_FILE } from "./durable-worker-payload.ts";
 import {
 	listRecentRunLocators,
 	listRunLocators,
+	readRunLocator,
 	locatorOlderThanPruneThreshold,
 	removeRunLocator,
 	type RunLocatorCache,
@@ -2516,20 +2517,33 @@ function toActivityRun(run: RunRow): ActivityRun {
 
 /** How long the activity loader keeps re-reading a run after it finished. */
 const ACTIVITY_FORGET_AFTER_MS = 10 * 60_000;
+/** Look for runs other processes started at most this often. */
+const ACTIVITY_DISCOVER_INTERVAL_MS = 5_000;
+/** Re-read run ids created this long before the previous discovery. */
+const ACTIVITY_DISCOVER_OVERLAP_MS = 5 * 60_000;
 
 export interface SessionActivityLoader {
 	/** Start following a run (its locator was just written). */
 	track(locator: RunRefLocator): void;
+	/** Follow a run another process announced; true when it is newly followed. */
+	trackRunId(runId: string): Promise<boolean>;
 	/** Find this session's recent runs in the index (e.g. a resumed session). */
 	seed(sinceMs: number): Promise<void>;
+	/**
+	 * Find this session's runs started since the last seed or discovery,
+	 * including runs other processes launched (for example a subagent-dispatch
+	 * coordinator). Throttled; reads only locators of recently created run ids.
+	 */
+	discover(nowMs?: number): Promise<void>;
 	load(): Promise<ActivityRun[]>;
 }
 
 /**
  * Loads the current session's runs for the activity widget. Unlike the panel
- * it never scans the whole run index on a timer: it re-reads only the runs it
- * was told about (`track`, `seed`), reusing the panel's file caches so
- * finished runs are not re-read while their files are unchanged.
+ * it never reads the whole run index on a timer: it re-reads the runs it was
+ * told about (`track`, `trackRunId`, `seed`) plus, at most every few seconds,
+ * the locators of recently created run ids (`discover`), reusing the panel's
+ * file caches so finished runs are not re-read while their files are unchanged.
  */
 export function createSessionActivityLoader(
 	sessionId: string,
@@ -2544,10 +2558,30 @@ export function createSessionActivityLoader(
 		if (locator.parentSessionId === sessionId)
 			tracked.set(locator.runId, locator);
 	};
+	let discoveredAt: number | undefined;
 	return {
 		track,
+		async trackRunId(runId) {
+			if (tracked.has(runId)) return false;
+			const locator = await readRunLocator(runId).catch(() => null);
+			if (locator === null) return false;
+			track(locator);
+			return tracked.has(runId);
+		},
 		async seed(sinceMs) {
+			discoveredAt = nowMs();
 			for (const locator of await listRecentRunLocators(sinceMs))
+				track(locator);
+		},
+		async discover(now = nowMs()) {
+			if (
+				discoveredAt !== undefined &&
+				now - discoveredAt < ACTIVITY_DISCOVER_INTERVAL_MS
+			)
+				return;
+			const since = (discoveredAt ?? now) - ACTIVITY_DISCOVER_OVERLAP_MS;
+			discoveredAt = now;
+			for (const locator of await listRecentRunLocators(since))
 				track(locator);
 		},
 		async load() {

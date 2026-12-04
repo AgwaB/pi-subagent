@@ -1,4 +1,4 @@
-import type { Dir, Dirent } from "node:fs";
+import { watch, type Dir, type Dirent } from "node:fs";
 import {
 	mkdir,
 	opendir,
@@ -338,6 +338,32 @@ export async function writeRunLocator(
 }
 
 const locatorListeners = new Set<(locator: RunRefLocator) => void>();
+
+/**
+ * Watch the run index for locators written by any process (for example a
+ * detached subagent-dispatch coordinator). Best effort: returns a no-op closer
+ * when the platform or a missing index cannot be watched, so callers must keep
+ * a polling fallback. The listener receives run ids, not verified locators.
+ */
+export function watchRunLocators(
+	listener: (runId: string) => void,
+): () => void {
+	try {
+		const watcher = watch(runIndexDir(), { persistent: false }, (_event, name) => {
+			const file = name === null ? undefined : String(name);
+			if (file === undefined || !RUN_ID_TIME_PATTERN.test(file)) return;
+			try {
+				listener(file.slice(0, -".json".length));
+			} catch {
+				// Observers must not break the watcher.
+			}
+		});
+		watcher.on("error", () => watcher.close());
+		return () => watcher.close();
+	} catch {
+		return () => undefined;
+	}
+}
 
 /**
  * Observe locators this process writes (every run start writes one), so
