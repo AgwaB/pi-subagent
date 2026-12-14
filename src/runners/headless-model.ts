@@ -33,7 +33,7 @@ import type {
 	ThinkingLevel,
 	ToolResultBudgetInput,
 } from "../core/constants.ts";
-import { abortFailureKind, sandboxAllowedDomains } from "../core/constants.ts";
+import { abortFailureKind, PERSISTENCE_FLAG, sandboxAllowedDomains } from "../core/constants.ts";
 import { SandboxUnavailableError, withSandboxedArgv } from "../sandbox/srt.ts";
 import { AttemptActivityRecorder } from "./activity.ts";
 import type { SessionInput, SessionLaunch } from "../sessions/types.ts";
@@ -76,6 +76,8 @@ export interface RunHeadlessModelOptions {
 	thinking?: ThinkingLevel;
 	/** Provider speed tier: passed as the child's --fast / --ultrafast extension flag. */
 	speed?: SpeedTier;
+	/** Passed as the child's --persistence extension flag when true. */
+	persistence?: boolean;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];
@@ -586,6 +588,9 @@ export function buildPiArgv(
 ): readonly [string, ...string[]] {
 	const argv: string[] = [
 		options.piCommand ?? "pi",
+		// Extension flags come first: Pi parses a flag it does not know yet as taking the next
+		// non-dash argument as its value, so a flag right before the prompt would swallow the task.
+		...extensionFlags(options),
 		"--mode",
 		"json",
 		"--print",
@@ -628,7 +633,6 @@ export function buildPiArgv(
 	}
 	if (model !== undefined) argv.push("--model", model);
 	if (thinking !== undefined) argv.push("--thinking", thinking);
-	if (options.speed !== undefined) argv.push(`--${options.speed}`);
 	if (!forkProfile && tools !== undefined && tools.length > 0)
 		argv.push("--tools", tools.join(","));
 	else if (!forkProfile && tools !== undefined) argv.push("--no-tools");
@@ -647,6 +651,14 @@ export function buildPiArgv(
 	// Pi interprets leading '-' as flags and '@' as file inclusion, even after '--'.
 	argv.push(/^[-@]/u.test(prompt) ? `Task instruction:\n${prompt}` : prompt);
 	return argv as [string, ...string[]];
+}
+
+/** Boolean Pi extension flags the child must register (`--fast`/`--ultrafast`, `--persistence`). */
+function extensionFlags(options: Pick<RunHeadlessModelOptions, "speed" | "persistence">): string[] {
+	return [
+		...(options.speed === undefined ? [] : [`--${options.speed}`]),
+		...(options.persistence === true ? [`--${PERSISTENCE_FLAG}`] : []),
+	];
 }
 
 export function toolResultBudgetExtensionPath(): string {

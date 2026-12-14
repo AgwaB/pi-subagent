@@ -58,6 +58,12 @@ export const THINKING_LEVELS = [
  * extension maps them to `service_tier` priority / ultrafast for the models that offer them).
  */
 export const SPEED_TIERS = ["fast", "ultrafast"] as const;
+/**
+ * Boolean Pi extension flag that `persistence: true` adds to the child (`--persistence`). An
+ * extension in the child must register it (a Codex persistent-mode extension keeps a supported
+ * model such as `openai-codex/gpt-6.3-astra` working toward the goal under a long task deadline).
+ */
+export const PERSISTENCE_FLAG = "persistence";
 
 export type Backend = (typeof BACKENDS)[number];
 export type ResolvedBackend = (typeof RESOLVED_BACKENDS)[number];
@@ -156,6 +162,8 @@ export interface SubagentTaskInput {
 	sessionId?: string;
 	thinking?: ThinkingLevel;
 	speed?: SpeedTier;
+	/** Start the child with the `--persistence` extension flag (out-of-process children only). */
+	persistence?: boolean;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];
@@ -194,6 +202,8 @@ export interface ResolveInput {
 	model?: string;
 	thinking?: ThinkingLevel;
 	speed?: SpeedTier;
+	/** Start the child with the `--persistence` extension flag (out-of-process children only). */
+	persistence?: boolean;
 	tools?: string[];
 	systemPrompt?: string;
 	skills?: string[];

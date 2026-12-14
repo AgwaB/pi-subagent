@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 export interface SubagentPreferences {
 	/** Show the below-editor activity widget. Default true. */
 	widget?: boolean;
-	/** Fallback for auto after visibility, sandbox, speed, isolation and session needs. */
+	/** Fallback for auto after visibility, sandbox, speed, persistence, isolation and session needs. */
 	defaultBackend?: "inline" | "headless" | "tmux";
 }
 

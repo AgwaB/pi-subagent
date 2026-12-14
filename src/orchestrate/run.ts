@@ -324,6 +324,7 @@ async function writeParallelErrorResult(options: {
 		model: options.taskInput.model,
 		thinking: options.taskInput.thinking,
 		speed: options.taskInput.speed,
+		persistence: options.taskInput.persistence,
 		activeAttemptId: options.attemptId,
 		attempts: [
 			{
@@ -404,7 +405,7 @@ export async function prepareSubagentSession(options: Pick<RunSubagentTaskOption
 			cwd: baseCwd, agent: requestedAgent, agentDefinition,
 			model: input.model ?? agentDefinition?.model, modelSelector: input.model ?? agentDefinition?.model, thinking: input.thinking ?? agentDefinition?.thinking,
 			tools: effectiveTools, systemPrompt: input.systemPrompt, skills: input.skills,
-			extensions: input.extensions, noExtensions: input.noExtensions, speed: input.speed, sandbox: input.sandbox ?? false, profile: "fresh",
+			extensions: input.extensions, noExtensions: input.noExtensions, speed: input.speed, persistence: input.persistence, sandbox: input.sandbox ?? false, profile: "fresh",
 		},
 	};
 	// Only omission inherits confinement; false/null are deliberate caller overrides.
@@ -718,6 +719,8 @@ export async function runPreparedSubagentExecution(
 		model: sessionLaunch.config.model,
 		thinking: sessionLaunch.config.thinking,
 		speed: input.speed,
+		// From the session config, so a resume shows the persistence it inherits.
+		persistence: sessionLaunch.config.persistence,
 		attempts: [],
 	});
 	const runningRecord = await upsertRunAttempt({
@@ -878,6 +881,7 @@ export async function runPreparedSubagentExecution(
 			model: sessionLaunch.config.model,
 			thinking: sessionLaunch.config.thinking,
 			speed: sessionLaunch.config.speed,
+			persistence: sessionLaunch.config.persistence,
 			tools: effectiveTools,
 			systemPrompt: sessionLaunch.config.systemPrompt,
 			skills: sessionLaunch.config.skills,

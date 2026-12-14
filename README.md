@@ -126,7 +126,7 @@ Retention: run artifacts under `.pi/agent/runs/` are kept until you prune them. 
 
 ### Panel
 
-See what each subagent is doing in a live TUI. The list shows one line per run (state, agent, the task's first line, time) and previews the selected run in two lines: what it is doing now, or its result or error, and its model, effort and speed. `Enter` opens the run's detail (task, now/result/error, model, tokens and cost); there `o` shows the full output, `l` stderr, `t` the whole task and `i` the run ids and paths, and `Esc` goes back. `Tab` switches between this conversation, this workspace and all runs. Active and recent finished runs are shown, with `m` to show more; raw session ids never are.
+See what each subagent is doing in a live TUI. The list shows one line per run (state, agent, the task's first line, time) and previews the selected run in two lines: what it is doing now, or its result or error, and its model, effort, speed and persistence. `Enter` opens the run's detail (task, now/result/error, model, tokens and cost); there `o` shows the full output, `l` stderr, `t` the whole task and `i` the run ids and paths, and `Esc` goes back. `Tab` switches between this conversation, this workspace and all runs. Active and recent finished runs are shown, with `m` to show more; raw session ids never are.
 
 Open the run monitor:
 

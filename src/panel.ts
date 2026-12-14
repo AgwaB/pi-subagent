@@ -125,10 +125,11 @@ interface RunRow {
 	dependency: string | null;
 	/** First line of the task, for the list row. */
 	taskLine: string | null;
-	/** Requested model, thinking level and speed tier recorded in run.json. */
+	/** Requested model, thinking level, speed tier and persistence recorded in run.json. */
 	model: string | null;
 	thinking: string | null;
 	speed: string | null;
+	persistence: boolean;
 	childSummary?: RunChildSummary;
 	tasks: TaskRow[];
 }
@@ -475,6 +476,7 @@ interface RegistryRunRecord {
 	model?: string;
 	thinking?: string;
 	speed?: string;
+	persistence?: boolean;
 	mode?: string;
 	status: Status;
 	backend?: string;
@@ -846,6 +848,7 @@ async function readRunFromRegistry(
 		model: optionalString(registry.model),
 		thinking: optionalString(registry.thinking),
 		speed: optionalString(registry.speed),
+		persistence: registry.persistence === true,
 		...(childSummary === undefined ? {} : { childSummary }),
 		tasks,
 	};
@@ -942,6 +945,7 @@ async function loadRunsFromCwd(
 			model: null,
 			thinking: null,
 			speed: null,
+			persistence: false,
 			...(childSummary === undefined ? {} : { childSummary }),
 			tasks,
 		});
@@ -2101,7 +2105,7 @@ export class SubagentPanel implements Component {
 		};
 	}
 
-	/** Model, effort and speed; tokens and cost once the run finished. */
+	/** Model, effort, speed and persistence; tokens and cost once the run finished. */
 	private modelText(run: RunRow): string {
 		const latest = run.tasks.at(-1);
 		const recorded = latest?.modelLabel || run.model;
@@ -2111,6 +2115,7 @@ export class SubagentPanel implements Component {
 			model?.name ?? "",
 			run.thinking ?? model?.thinking ?? "",
 			run.speed ?? "",
+			run.persistence ? "persistent" : "",
 			usage?.tokens ? fmtTokens(usage.tokens) : "",
 			usage?.cost ? fmtCost(usage.cost) : "",
 		]

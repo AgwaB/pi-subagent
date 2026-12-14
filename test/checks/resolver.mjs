@@ -130,7 +130,7 @@ for (const testCase of cases) {
       assert.equal(resolveBackend({ tasks: [{ task: "one", session: { keep: false } }] }).backend, defaultBackend);
       assert.equal(resolveBackend({ backend: "headless", task: "inspect" }).backend, "headless");
       assert.equal(resolveBackend({ visible: true }).backend, "tmux");
-      for (const input of [{ sandbox: true }, { speed: "fast" }, { worktree: true }, { cwd: "/foreign-cwd" }, { session: { keep: true } }])
+      for (const input of [{ sandbox: true }, { speed: "fast" }, { persistence: true }, { worktree: true }, { cwd: "/foreign-cwd" }, { session: { keep: true } }])
         assert.equal(resolveBackend(input).backend, "headless");
     }
     await writeFile(path, JSON.stringify({ defaultBackend: "invalid", widget: true }));
