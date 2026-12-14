@@ -94,6 +94,7 @@ const SUPPORTED_KEYS = new Set([
 	"thinkingLevel",
 	"reasoningLevel",
 	"speed",
+	"persistence",
 	"action",
 	"runId",
 	"attemptId",
@@ -136,6 +137,10 @@ const SPEED_SCHEMA = Type.Union(
 			'Provider speed tier for the child: "fast" or "ultrafast" passes the --fast / --ultrafast Pi flag, which an extension in the child must provide (e.g. OpenAI fast mode: service_tier priority / ultrafast on models that offer it; ultrafast only on gpt-6.2-sol). Runs out of process (auto picks headless; inline is refused). Costs more usage. Omit for the normal tier.',
 	},
 );
+const PERSISTENCE_SCHEMA = Type.Boolean({
+	description:
+		"true starts the child with the --persistence Pi flag, which an extension in the child must provide (e.g. Codex persistent mode: openai-codex/gpt-6.3-astra keeps working toward the goal under a 24-hour task deadline; set that model explicitly). Runs out of process (auto picks headless; inline is refused). Long runs use much more provider usage. Omit unless the user asks for persistent mode.",
+});
 const SESSION_SCHEMA = Type.Object({
 	mode: Type.Optional(Type.Union(SESSION_MODES.map((mode) => Type.Literal(mode)), { default: "fresh" })),
 	runId: Type.Optional(Type.String({ minLength: 1, description: "Previously returned runId to resume (resume only)." })),
@@ -163,6 +168,7 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value))),
 	),
 	speed: Type.Optional(SPEED_SCHEMA),
+	persistence: Type.Optional(PERSISTENCE_SCHEMA),
 	tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
 	systemPrompt: Type.Optional(Type.String({ minLength: 1 })),
 	skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
@@ -1162,6 +1168,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 				),
 			),
 			speed: Type.Optional(SPEED_SCHEMA),
+			persistence: Type.Optional(PERSISTENCE_SCHEMA),
 			action: Type.Optional(
 				Type.Union(
 					[

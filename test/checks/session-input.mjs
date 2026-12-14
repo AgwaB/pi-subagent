@@ -30,8 +30,8 @@ const invalid = [
 	[{ tasks: [{ task: "inspect", session: { mode: "fork" }, thinkingLevel: "high" }] }, /thinking/],
 	[{ model: "fake/model", tasks: [{ task: "inspect", session: { mode: "fork" } }] }, /model/],
 ];
-for (const key of ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "toolResultBudget"]) {
-	const values = { agent: "worker", model: "fake/model", thinking: "low", tools: [], systemPrompt: "role", skills: [], extensions: [], noExtensions: false, speed: "fast", toolResultBudget: { maxTotalChars: 1 } };
+for (const key of ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "persistence", "toolResultBudget"]) {
+	const values = { agent: "worker", model: "fake/model", thinking: "low", tools: [], systemPrompt: "role", skills: [], extensions: [], noExtensions: false, speed: "fast", persistence: true, toolResultBudget: { maxTotalChars: 1 } };
 	invalid.push([{ session: { mode: "fork" }, [key]: values[key] }, new RegExp(key)]);
 }
 for (const [input, pattern] of invalid) {

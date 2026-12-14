@@ -60,6 +60,12 @@ assert.ok(argv("ultrafast").includes("--ultrafast"));
 assert.ok(argv("fast").includes("--fast"));
 assert.ok(!argv().some((arg) => arg === "--fast" || arg === "--ultrafast"));
 assert.equal(argv("fast").at(-1).includes("Task"), true, "the prompt stays last");
+// Regression: Pi takes the next non-dash argument as the value of a flag it does not know yet,
+// so the speed flag must be followed by another flag, never by the prompt (0.9.0 lost the task).
+for (const speed of ["fast", "ultrafast"]) {
+	const built = argv(speed);
+	assert.match(built[built.indexOf(`--${speed}`) + 1], /^-/u, `--${speed} is followed by a flag`);
+}
 
 // Backend: inline children never get session_start, so extensions cannot act on the flag.
 // auto picks headless when a speed is set; an explicit inline request is refused.

@@ -313,6 +313,7 @@ The locator index is only a pointer for finding runs across cwd boundaries. `run
 | `model` | Select a Pi model/provider for model-backed workers. |
 | `thinking` / `thinkingLevel` / `reasoningLevel` | Set the reasoning level. |
 | `speed` | `"fast"` or `"ultrafast"`: start the child with the `--fast` / `--ultrafast` Pi flag. An extension in the child must register that flag (an OpenAI fast-mode extension maps it to `service_tier` priority / ultrafast on models that offer it, e.g. ultrafast only on `openai-codex/gpt-6.2-sol`); without one the run fails (`Unknown option`) rather than running at the normal tier. Needs an out-of-process child: `auto` then picks `headless`, and `backend: "inline"` is refused (inline children never start extensions). Faster tiers use more of the provider's usage. May be set top-level or per task; omit for the normal tier. |
+| `persistence` | `true`: start the child with the `--persistence` Pi flag. An extension in the child must register that flag (a Codex persistent-mode extension keeps a supported model, e.g. `openai-codex/gpt-6.3-astra`, working toward the goal under a long task deadline, and is inactive on other models, so set that model explicitly); without one the run fails (`Unknown option`) rather than running in the normal mode. Needs an out-of-process child: `auto` then picks `headless`, and `backend: "inline"` is refused (inline children never start extensions). Persistent children can run for hours and use much more of the provider's usage. May be set top-level or per task (a task's `false` overrides a top-level `true`); combines with `speed`. |
 | `tools` | Tool allowlist. With a named agent this may only narrow agent-declared tools; it cannot expand authority. For agentless runs it sets the full tool allowlist. |
 | `roleContext` | Add one-off role instructions without creating an agent file. |
 | `agentScope` | Restrict agent lookup to `auto`, `global`, or `project`. |
@@ -343,7 +344,7 @@ Out-of-process child Pi sessions are kept by default on a best-effort basis, so 
 
 Rules:
 
-- `runId` is only for resume; `keep: false` is only for fresh. A resume refuses overrides of the original agent, model, thinking, tools, system prompt, skills, extensions or speed; repeating either the original model selector or its observed provider/model identity is accepted. A fork refuses `agent`, `model`, `thinking`, `tools`, `systemPrompt`, `skills`, `extensions`, `noExtensions`, `speed` and `toolResultBudget`; use `roleContext` for task-local instructions.
+- `runId` is only for resume; `keep: false` is only for fresh. A resume refuses overrides of the original agent, model, thinking, tools, system prompt, skills, extensions, speed or persistence; repeating either the original model selector or its observed provider/model identity is accepted. A fork refuses `agent`, `model`, `thinking`, `tools`, `systemPrompt`, `skills`, `extensions`, `noExtensions`, `speed`, `persistence` and `toolResultBudget`; use `roleContext` for task-local instructions.
 - resume and fork need an out-of-process backend (headless or tmux) and no worktree. `auto` picks headless for resume, fork or explicit `keep: true` (including any parallel task). Explicit inline with any of those is a validation error. Omitted `keep` does not change backend selection; an inline run is simply ephemeral, as its metadata reports.
 - resume requires a terminal source run whose kept session file still exists. Omit `cwd` to resume in the source run's recorded cwd (on the Pi tool path this ignores the host context cwd); an explicit `cwd` must match it, and a mismatch names the expected cwd. Fork requires a persisted parent session (`--no-session` parents cannot fork) in the same cwd. The Pi tool injects the parent session file, model and thinking level automatically; code API callers pass `parentSessionFile`.
 - One run at a time per session: an exclusive lease (`.lease.json`) refuses a concurrent resume. A stale lease is reclaimed only when its owner and tracked children are proven dead; after the owner relinquishes cleanup, only the children need to be proven dead. The short mutation mutex has a finite, heartbeating stale timeout for crash recovery.
@@ -469,6 +470,7 @@ Backend is optional. When omitted, the engine uses auto-selection:
 | `visible: true` | `tmux` |
 | sandbox enabled | `headless`, unless tmux/visible is explicit |
 | `speed: "fast"` or `"ultrafast"` (single or any parallel task) | `headless` |
+| `persistence: true` (single or any parallel task) | `headless` |
 | worktree isolation requested (`worktree`, `workspace: "worktree"`, `worktreePolicy: "required"`, or `workspace: "auto"` with a sandbox) | `headless` |
 | effective cwd (the `cwd` argument, or the extension context's cwd when the argument is omitted) is a directory other than the parent process cwd | `headless` |
 | resume, fork or explicit `session.keep: true` (single or any parallel task) | `headless` |
@@ -480,7 +482,7 @@ Rules above apply to `auto`, in table order. Supported explicit backend values a
 { "defaultBackend": "headless" }
 ```
 
-`defaultBackend` accepts `"inline"`, `"headless"` or `"tmux"`. It applies only when backend is auto and no visibility, sandbox, speed, isolation/cwd or explicit session need decides. It never overrides an explicit backend. Without the preference, normal single and parallel runs retain the engine's inline default. Use `visible: true` only when you want a tmux-backed visible worker.
+`defaultBackend` accepts `"inline"`, `"headless"` or `"tmux"`. It applies only when backend is auto and no visibility, sandbox, speed, persistence, isolation/cwd or explicit session need decides. It never overrides an explicit backend. Without the preference, normal single and parallel runs retain the engine's inline default. Use `visible: true` only when you want a tmux-backed visible worker.
 
 `inline` runs the child session inside the parent Pi process and inherits the parent's ambient extensions. An extension that re-registers a built-in tool (for example a `bash` wrapper) binds that tool to the parent's process cwd, so inline cannot guarantee that tools operate inside a managed worktree or in another `cwd`. Auto-selection therefore uses `headless` for those requests, and an explicit `backend: "inline"` combined with a worktree request is rejected as a validation error instead of silently running against the shared checkout.
 
@@ -585,7 +587,7 @@ Every run keeps its task text in `task.md` (foreground runs write it when the at
 
 `result.json` carries `metadata.provider`, `metadata.model`, `metadata.usage` (token/cost totals summed across the run's assistant messages), and `metadata.stopReason` on every backend; headless and tmux derive them from Pi's JSON event stream, inline from the SDK session's messages.
 
-`run.json` also records the requested `agent` name, `model`, `thinking` level and `speed` tier when given (the model and thinking level may come from the agent definition); they are for display only (the activity widget and panel).
+`run.json` also records the requested `agent` name, `model`, `thinking` level, `speed` tier and `persistence: true` when given (the model and thinking level may come from the agent definition); they are for display only (the activity widget and panel).
 
 `run.json` records a `parentSessionId` field: the Pi session id of the session that launched the run, injected from the tool context (not a model-settable argument); programmatic `runSubagent()` callers may pass it explicitly. Consumers (e.g. status panels) can use it to scope a shared per-`cwd` runs directory to the session that owns each run. The field is omitted when no session id is available, and older records simply lack it.
 

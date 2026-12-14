@@ -43,6 +43,7 @@ export interface SessionExecutionConfig {
 	extensions?: string[];
 	noExtensions?: boolean;
 	speed?: ResolveInput["speed"];
+	persistence?: boolean;
 	sandbox?: ResolveInput["sandbox"];
 	profile: "fresh" | "fork";
 	forkParentSessionId?: string;
@@ -76,6 +77,7 @@ export function assertSessionLaunch(value: unknown): asserts value is SessionLau
 	if (config.thinking !== undefined && !isThinkingLevel(config.thinking)) throw new Error("session config thinking is invalid.");
 	if (config.noExtensions !== undefined && typeof config.noExtensions !== "boolean") throw new Error("session config noExtensions is invalid.");
 	if (config.speed !== undefined && config.speed !== "fast" && config.speed !== "ultrafast") throw new Error("session config speed is invalid.");
+	if (config.persistence !== undefined && typeof config.persistence !== "boolean") throw new Error("session config persistence is invalid.");
 	if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox !== "boolean" &&
 		(!isRecord(config.sandbox) || Object.keys(config.sandbox).some((key) => key !== "allowedDomains") ||
 		(config.sandbox.allowedDomains !== undefined && (!Array.isArray(config.sandbox.allowedDomains) || !config.sandbox.allowedDomains.every((domain) => typeof domain === "string" && domain.length > 0))))) throw new Error("session config sandbox is invalid.");

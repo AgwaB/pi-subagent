@@ -48,11 +48,19 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
       "inline",
     );
   }
+  // The same holds for --persistence.
+  const persistence = input.persistence === true || input.tasks?.some((task) => task.persistence === true) === true;
+  if (requested === "inline" && persistence) {
+    return failed(
+      "persistence needs an out-of-process child: inline sessions do not start extensions, so the --persistence flag would not apply. Use backend headless (or auto) or tmux.",
+      "inline",
+    );
+  }
   if (requested !== "auto") return completed(requested);
 
   if (input.visible) return completed("tmux");
   if (input.sandbox) return completed("headless");
-  if (speed !== undefined) return completed("headless");
+  if (speed !== undefined || persistence) return completed("headless");
   if (isolation !== undefined) return completed("headless");
   // Omitted keep is best-effort retention; only an explicit session need forces a child process.
   const needsSession = (session: typeof input.session) => session?.keep === true || session?.mode === "resume" || session?.mode === "fork";

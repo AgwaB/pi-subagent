@@ -132,10 +132,11 @@ export interface RunRecord {
 	parentSessionId?: string;
 	/** Requested agent name, for display only. */
 	agent?: string;
-	/** Requested model, thinking level and speed tier, for display only. */
+	/** Requested model, thinking level, speed tier and persistence, for display only. */
 	model?: string;
 	thinking?: ThinkingLevel;
 	speed?: SpeedTier;
+	persistence?: boolean;
 	mode: ExecutionMode;
 	status: Status;
 	failureKind: FailureKind | null;
@@ -203,6 +204,7 @@ export interface BeginRunOptions extends RunRef {
 	model?: string;
 	thinking?: ThinkingLevel;
 	speed?: SpeedTier;
+	persistence?: boolean;
 	activeAttemptId?: string | null;
 	attempts?: Array<
 		Pick<RunAttemptRecord, "attemptId"> & Partial<RunAttemptRecord>
@@ -656,9 +658,9 @@ function v1TasksToAttempts(
 
 /** Display-only launch fields that `existing` does not record yet. */
 function displayLaunchFields(
-	existing: Pick<RunRecord, "model" | "thinking" | "speed">,
-	options: Pick<BeginRunOptions, "model" | "thinking" | "speed">,
-): Pick<RunRecord, "model" | "thinking" | "speed"> {
+	existing: Pick<RunRecord, "model" | "thinking" | "speed" | "persistence">,
+	options: Pick<BeginRunOptions, "model" | "thinking" | "speed" | "persistence">,
+): Pick<RunRecord, "model" | "thinking" | "speed" | "persistence"> {
 	return {
 		...(existing.model === undefined && typeof options.model === "string"
 			? { model: options.model }
@@ -668,6 +670,9 @@ function displayLaunchFields(
 			: {}),
 		...(existing.speed === undefined && options.speed !== undefined
 			? { speed: options.speed }
+			: {}),
+		...(existing.persistence === undefined && options.persistence === true
+			? { persistence: true }
 			: {}),
 	};
 }

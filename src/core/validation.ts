@@ -142,7 +142,7 @@ function validateSessionCombinations(input: ResolveInput, field: string, backend
 	if (mode === "fresh") return undefined;
 	if (resolveWorktreeIntent(input) === "worktree") return failure(`${field}: ${mode} is not supported with worktree execution.`, backend);
 	if (mode === "fork") {
-		const overrides = ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "toolResultBudget"] as const;
+		const overrides = ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "persistence", "toolResultBudget"] as const;
 		const specified = overrides.filter((key) => input[key] !== undefined);
 		if (specified.length > 0) return failure(`${field}: cache-sharing fork does not allow overrides: ${specified.join(", ")}. Use roleContext for task-local instructions.`, backend);
 	}
@@ -493,6 +493,12 @@ function validateTaskItem(
 	const speed = validateSpeed(value.speed, `${fieldName}.speed`, backend);
 	if (speed && typeof speed !== "string") return speed;
 	if (speed !== undefined) task.speed = speed;
+
+	if (value.persistence !== undefined) {
+		const persistence = validateBoolean(value.persistence, `${fieldName}.persistence`, backend);
+		if (typeof persistence !== "boolean") return persistence;
+		task.persistence = persistence;
+	}
 
 	return task;
 }
@@ -900,6 +906,12 @@ export function validateResolveInput(
 	const speed = validateSpeed(raw.speed, "speed", backendForKnownFailure);
 	if (speed && typeof speed !== "string") return speed;
 	if (speed !== undefined) input.speed = speed;
+
+	if (raw.persistence !== undefined) {
+		const persistence = validateBoolean(raw.persistence, "persistence", backendForKnownFailure);
+		if (typeof persistence !== "boolean") return persistence;
+		input.persistence = persistence;
+	}
 
 	const requested = backend ?? "auto";
 	const sandboxed = input.sandbox !== undefined && input.sandbox !== null;

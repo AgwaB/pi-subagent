@@ -168,7 +168,7 @@ export async function resolveContinuation(input: ResolveInput, cwd: string, back
 		const launch = { session: { ...session, mode: "resume" as const, file, resumedFrom: sourceRunId }, config };
 		assertSessionLaunch(launch);
 		if (!await sameCwd(cwd, config.cwd)) throw new SessionValidationError(`resume cwd mismatch: the source run used cwd ${config.cwd}; omit cwd or pass that cwd.`);
-		for (const key of ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed"] as const) {
+		for (const key of ["agent", "model", "thinking", "tools", "systemPrompt", "skills", "extensions", "noExtensions", "speed", "persistence"] as const) {
 			if (key === "model" && input.model !== undefined && input.model === config.modelSelector) continue;
 			if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(config[key]))
 				throw new SessionValidationError(`resume must reuse the original ${key}; omit the override or use a fresh session.`);

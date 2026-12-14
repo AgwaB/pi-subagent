@@ -285,6 +285,8 @@ export async function startAsyncSubagentRun(
 		model: sessionLaunch.config.model,
 		thinking: sessionLaunch.config.thinking,
 		speed: input.speed,
+		// From the session config, so a resume shows the persistence it inherits.
+		persistence: sessionLaunch.config.persistence,
 		activeAttemptId: attemptId,
 		attempts: [],
 	});
