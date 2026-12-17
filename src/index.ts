@@ -173,7 +173,7 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 	thinking: Type.Optional(
 		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value)), {
 			description:
-				"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level.",
+				"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level when the parent model is also inherited.",
 		}),
 	),
 	speed: Type.Optional(SPEED_SCHEMA),
@@ -1163,7 +1163,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 					THINKING_LEVELS.map((value) => Type.Literal(value)),
 					{
 						description:
-							"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level.",
+							"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level when the parent model is also inherited.",
 					},
 				),
 			),

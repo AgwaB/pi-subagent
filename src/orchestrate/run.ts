@@ -402,8 +402,10 @@ export async function prepareSubagentSession(options: Pick<RunSubagentTaskOption
 	const effectiveTools = inherited !== undefined ? inherited.tools : resolveEffectiveTools(input, agentDefinition);
 	// A fresh worker defaults to the model and thinking level the parent session
 	// is already using; the explicit call argument and agent frontmatter win.
+	// The parent thinking level travels only with the parent model, so a selected
+	// model keeps its own default or `:<level>` suffix.
 	// Fork keeps its own parent-model path, and resume re-pins the recorded model.
-	const inheritParent = readPreferences().inheritParentModel !== false;
+	const inheritParent = (input.model ?? agentDefinition?.model) === undefined && readPreferences().inheritParentModel !== false;
 	const parentModel = inheritParent ? input.parentModel : undefined;
 	const parentThinking = inheritParent ? input.parentThinking : undefined;
 	const sessionLaunch: SessionLaunch = options.sessionLaunch ?? {

@@ -51,6 +51,26 @@ thinking: medium
 Front body.
 `,
 	);
+	await writeFile(
+		join(cwd, ".pi", "agents", "model-only.md"),
+		`---
+name: model-only
+description: agent model without thinking
+model: agent/cheap-model
+---
+Model-only body.
+`,
+	);
+	await writeFile(
+		join(cwd, ".pi", "agents", "thinking-only.md"),
+		`---
+name: thinking-only
+description: agent thinking without model
+thinking: low
+---
+Thinking-only body.
+`,
+	);
 
 	// A fresh run with no call or agent selection inherits the parent values,
 	// and they reach the child argv.
@@ -105,6 +125,51 @@ Front body.
 		});
 		assert.equal(explicit.sessionLaunch.config.model, "provider/explicit");
 		assert.equal(explicit.sessionLaunch.config.thinking, "max");
+	}
+
+	// The parent thinking level travels only with the parent model: a model
+	// selected by the call or the agent keeps its own default or suffix.
+	{
+		const explicitModel = await prepare(cwd, "run_model_only", {
+			parentModel: "provider/parent-a",
+			parentThinking: "high",
+			model: "provider/explicit",
+		});
+		assert.equal(explicitModel.sessionLaunch.config.model, "provider/explicit");
+		assert.equal(explicitModel.sessionLaunch.config.thinking, undefined);
+		assert.equal(childArgv(explicitModel).includes("--thinking"), false);
+
+		const suffixed = await prepare(cwd, "run_model_suffix", {
+			parentModel: "provider/parent-a",
+			parentThinking: "high",
+			model: "provider/explicit:low",
+		});
+		assert.equal(valueAfter(childArgv(suffixed), "--model"), "provider/explicit:low");
+		assert.equal(childArgv(suffixed).includes("--thinking"), false, "a :low suffix is not overridden by the parent level");
+
+		const agentModel = await prepare(cwd, "run_agent_model_only", {
+			agent: "model-only",
+			parentModel: "provider/parent-a",
+			parentThinking: "high",
+		});
+		assert.equal(agentModel.sessionLaunch.config.model, "agent/cheap-model");
+		assert.equal(agentModel.sessionLaunch.config.thinking, undefined);
+
+		const agentThinking = await prepare(cwd, "run_agent_thinking_only", {
+			agent: "thinking-only",
+			parentModel: "provider/parent-a",
+			parentThinking: "high",
+		});
+		assert.equal(agentThinking.sessionLaunch.config.model, "provider/parent-a");
+		assert.equal(agentThinking.sessionLaunch.config.thinking, "low");
+
+		const explicitThinking = await prepare(cwd, "run_thinking_only", {
+			parentModel: "provider/parent-a",
+			parentThinking: "high",
+			thinking: "minimal",
+		});
+		assert.equal(explicitThinking.sessionLaunch.config.model, "provider/parent-a");
+		assert.equal(explicitThinking.sessionLaunch.config.thinking, "minimal");
 	}
 
 	// The opt-out ignores the parent but keeps call/agent selection working.
