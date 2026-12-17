@@ -8,6 +8,12 @@ export interface SubagentPreferences {
 	widget?: boolean;
 	/** Fallback for auto after visibility, sandbox, speed, persistence, isolation and session needs. */
 	defaultBackend?: "inline" | "headless" | "tmux";
+	/**
+	 * Fresh runs default to the parent session's model and thinking level when
+	 * neither the call nor the agent frontmatter selects them. Set false to
+	 * ignore the parent and use Pi's configured default instead.
+	 */
+	inheritParentModel?: boolean;
 }
 
 export function preferencesPath(): string {
@@ -21,10 +27,11 @@ export function readPreferences(): SubagentPreferences {
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(preferencesPath(), "utf8"));
 		if (typeof parsed !== "object" || parsed === null) return {};
-		const { widget, defaultBackend } = parsed as { widget?: unknown; defaultBackend?: unknown };
+		const { widget, defaultBackend, inheritParentModel } = parsed as { widget?: unknown; defaultBackend?: unknown; inheritParentModel?: unknown };
 		return {
 			...(typeof widget === "boolean" ? { widget } : {}),
 			...(defaultBackend === "inline" || defaultBackend === "headless" || defaultBackend === "tmux" ? { defaultBackend } : {}),
+			...(typeof inheritParentModel === "boolean" ? { inheritParentModel } : {}),
 		};
 	} catch {
 		return {};

@@ -310,8 +310,8 @@ The locator index is only a pointer for finding runs across cwd boundaries. `run
 | `concurrency` | Cap parallel run fan-out. |
 | `failFast` | For synchronous parallel runs, stop scheduling new siblings after the first failed result. |
 | `cancelSiblingsOnFailure` | For synchronous parallel runs, abort already-running siblings after the first failed result; implies fail-fast scheduling. |
-| `model` | Select a Pi model/provider for model-backed workers. |
-| `thinking` / `thinkingLevel` / `reasoningLevel` | Set the reasoning level. |
+| `model` | Select a Pi model/provider for model-backed workers. Defaults to the agent frontmatter model, then the parent session's model. |
+| `thinking` / `thinkingLevel` / `reasoningLevel` | Set the reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level when the parent model is also inherited. |
 | `speed` | `"fast"` or `"ultrafast"`: start the child with the `--fast` / `--ultrafast` Pi flag. An extension in the child must register that flag (an OpenAI fast-mode extension maps it to `service_tier` priority / ultrafast on models that offer it, e.g. ultrafast only on `openai-codex/gpt-6.2-sol`); without one the run fails (`Unknown option`) rather than running at the normal tier. Needs an out-of-process child: `auto` then picks `headless`, and `backend: "inline"` is refused (inline children never start extensions). Faster tiers use more of the provider's usage. May be set top-level or per task; omit for the normal tier. |
 | `persistence` | `true`: start the child with the `--persistence` Pi flag. An extension in the child must register that flag (a Codex persistent-mode extension keeps a supported model, e.g. `openai-codex/gpt-6.3-astra`, working toward the goal under a long task deadline, and is inactive on other models, so set that model explicitly); without one the run fails (`Unknown option`) rather than running in the normal mode. Needs an out-of-process child: `auto` then picks `headless`, and `backend: "inline"` is refused (inline children never start extensions). Persistent children can run for hours and use much more of the provider's usage. May be set top-level or per task (a task's `false` overrides a top-level `true`); combines with `speed`. |
 | `tools` | Tool allowlist. With a named agent this may only narrow agent-declared tools; it cannot expand authority. For agentless runs it sets the full tool allowlist. |
@@ -485,6 +485,8 @@ Rules above apply to `auto`, in table order. Supported explicit backend values a
 
 `defaultBackend` accepts `"inline"`, `"headless"` or `"tmux"`. It applies only when backend is auto and no visibility, sandbox, speed, persistence, isolation/cwd or explicit session need decides. It never overrides an explicit backend. Without the preference, normal single and parallel runs retain the engine's inline default. Use `visible: true` only when you want a tmux-backed visible worker.
 
+The same file accepts `inheritParentModel` (default `true`). When `true`, a fresh run whose call and agent frontmatter select no `model` uses the parent session's model, and its thinking level unless the call or agent sets `thinking`. Set it to `false` to use Pi's configured defaults instead. See [Model controls](#model-controls).
+
 `inline` runs the child session inside the parent Pi process and inherits the parent's ambient extensions. An extension that re-registers a built-in tool (for example a `bash` wrapper) binds that tool to the parent's process cwd, so inline cannot guarantee that tools operate inside a managed worktree or in another `cwd`. Auto-selection therefore uses `headless` for those requests, and an explicit `backend: "inline"` combined with a worktree request is rejected as a validation error instead of silently running against the shared checkout.
 
 The single-file (Bun-compiled) `pi` binary embeds Pi's SDK in its own module graph. The engine imports it in-process (so inline runs still work), but a detached async worker is a plain script and cannot see that embedded SDK. On that binary, async runs that would fall back to `inline` therefore resolve to `headless` (a `defaultBackend` of `headless` or `tmux` is kept), and an explicit `backend: "inline"` with `async: true`, `onComplete: "notify"`, or `onComplete: "detach"` is rejected as a validation error. Helper scripts are launched with `BUN_BE_BUN=1` so the binary runs them as Bun, and the marker is stripped again before every child Pi starts. None of this changes behaviour on a Node install.
@@ -553,6 +555,8 @@ off | minimal | low | medium | high | xhigh | max
 `max` requires Pi 0.80.6 or newer. Pi clamps a level the selected model does not offer to the nearest supported one; for `max` that is the model's highest level.
 
 These options may also be set per task in `tasks[]`.
+
+Precedence for a fresh run is: the call argument, then the named agent's frontmatter, then the parent session's current model and thinking level. The parent thinking level is inherited only together with the parent model: when the call or agent selects a model, the thinking level comes from the call, the agent, or the model's `:<level>` suffix, otherwise Pi's default. The parent values are what the launching Pi session is already using; resume re-pins the model recorded in the resumed session, and fork always uses the parent model. Set `inheritParentModel: false` in `~/.pi/agent/pi-subagent.json` to ignore the parent values and fall back to Pi's configured model and thinking level.
 
 Timeout notes:
 
