@@ -25,6 +25,7 @@ import {
 	type SubagentTaskInput,
 } from "../core/constants.ts";
 import { resolveBackend } from "../core/resolver.ts";
+import { readPreferences } from "../preferences.ts";
 import { DURABLE_WORKER_TASK_FILE } from "../durable-worker-payload.ts";
 import { runHeadlessModel } from "../runners/headless-model.ts";
 import { runInlineModel } from "../runners/inline.ts";
@@ -399,11 +400,18 @@ export async function prepareSubagentSession(options: Pick<RunSubagentTaskOption
 	const requestedAgent = inherited?.agent ?? input.agent ?? `${backend}-worker`;
 	const agentDefinition = inherited !== undefined ? inherited.agentDefinition : input.agent === undefined ? undefined : await loadAgentByName(input.agent, baseCwd, input.agentScope);
 	const effectiveTools = inherited !== undefined ? inherited.tools : resolveEffectiveTools(input, agentDefinition);
+	// A fresh worker defaults to the model and thinking level the parent session
+	// is already using; the explicit call argument and agent frontmatter win.
+	// Fork keeps its own parent-model path, and resume re-pins the recorded model.
+	const inheritParent = readPreferences().inheritParentModel !== false;
+	const parentModel = inheritParent ? input.parentModel : undefined;
+	const parentThinking = inheritParent ? input.parentThinking : undefined;
 	const sessionLaunch: SessionLaunch = options.sessionLaunch ?? {
 		session: { ...freshSession(input, runId, backend), ...continuation?.session },
 		config: inherited ?? {
 			cwd: baseCwd, agent: requestedAgent, agentDefinition,
-			model: input.model ?? agentDefinition?.model, modelSelector: input.model ?? agentDefinition?.model, thinking: input.thinking ?? agentDefinition?.thinking,
+			model: input.model ?? agentDefinition?.model ?? parentModel, modelSelector: input.model ?? agentDefinition?.model ?? parentModel,
+			thinking: input.thinking ?? agentDefinition?.thinking ?? parentThinking,
 			tools: effectiveTools, systemPrompt: input.systemPrompt, skills: input.skills,
 			extensions: input.extensions, noExtensions: input.noExtensions, speed: input.speed, persistence: input.persistence, sandbox: input.sandbox ?? false, profile: "fresh",
 		},

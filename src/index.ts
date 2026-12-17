@@ -162,10 +162,19 @@ const SUBAGENT_TASK_SCHEMA = Type.Object({
 	visible: Type.Optional(Type.Boolean()),
 	cwd: Type.Optional(Type.String({ minLength: 1 })),
 	timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
-	model: Type.Optional(Type.String({ minLength: 1 })),
+	model: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"Optional Pi model pattern or provider/model id. Defaults to the agent frontmatter model, then the parent session's model.",
+		}),
+	),
 	session: Type.Optional(SESSION_SCHEMA),
 	thinking: Type.Optional(
-		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value))),
+		Type.Union(THINKING_LEVELS.map((value) => Type.Literal(value)), {
+			description:
+				"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level.",
+		}),
 	),
 	speed: Type.Optional(SPEED_SCHEMA),
 	persistence: Type.Optional(PERSISTENCE_SCHEMA),
@@ -1096,7 +1105,7 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 				Type.String({
 					minLength: 1,
 					description:
-						"Optional Pi model pattern or provider/model id for model-backed subagents.",
+						"Optional Pi model pattern or provider/model id for model-backed subagents. Defaults to the agent frontmatter model, then the parent session's model.",
 				}),
 			),
 			session: Type.Optional(SESSION_SCHEMA),
@@ -1152,7 +1161,10 @@ export default function registerSubagentEngine(pi: ExtensionAPI) {
 			thinking: Type.Optional(
 				Type.Union(
 					THINKING_LEVELS.map((value) => Type.Literal(value)),
-					{ description: "Optional Pi thinking/reasoning level." },
+					{
+						description:
+							"Optional Pi thinking/reasoning level. Defaults to the agent frontmatter, then the parent session's thinking level.",
+					},
 				),
 			),
 			thinkingLevel: Type.Optional(
