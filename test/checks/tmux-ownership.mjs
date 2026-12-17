@@ -1052,15 +1052,20 @@ process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "ass
 			"async tmux run must reach a terminal record after its child exits",
 		);
 		assert.equal(asyncCompleteWait.snapshot?.status, "completed");
-		const asyncCompleteEvents = await readFile(
-			join(
-				asyncCompleteCwd,
-				".pi/agent/runs",
-				asyncCompleteRun.runId,
-				"events.jsonl",
-			),
-			"utf8",
+		// The finalizer appends the terminal event right after committing the
+		// record that wait observes, so allow it a moment to land.
+		const asyncCompleteEventsPath = join(
+			asyncCompleteCwd,
+			".pi/agent/runs",
+			asyncCompleteRun.runId,
+			"events.jsonl",
 		);
+		let asyncCompleteEvents = "";
+		for (let attempt = 0; attempt < 100; attempt += 1) {
+			asyncCompleteEvents = await readFile(asyncCompleteEventsPath, "utf8");
+			if (/"type":"run\.completed"/u.test(asyncCompleteEvents)) break;
+			await sleep(50);
+		}
 		assert.match(asyncCompleteEvents, /"type":"run\.completed"/u);
 		process.env.PATH = originalPath;
 	}
