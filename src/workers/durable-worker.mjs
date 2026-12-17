@@ -111,7 +111,10 @@ function spawnTerminalFinalizer({ ref, attemptId, status, worker, cwd }) {
 		detached: true,
 		stdio: "ignore",
 		env: {
-			PATH: "/usr/bin:/bin",
+			// Finalizer cleanup re-checks a tmux run's private socket with the
+			// same tmux the runner resolved from this PATH; a fixed system PATH
+			// misses user installs (e.g. Homebrew) and blocks the commit forever.
+			PATH: process.env.PATH || "/usr/bin:/bin",
 			LC_ALL: "C",
 			LANG: "C",
 		},

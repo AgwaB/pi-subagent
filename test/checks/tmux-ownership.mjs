@@ -1019,6 +1019,49 @@ await new Promise((resolveSleep) => setTimeout(resolveSleep, 10_000));
 		);
 		await sleep(3_100);
 		assert.equal(await pathExists(socketLossLatePath), false);
+
+		// A durable async tmux run must reach a terminal record. tmux is found
+		// through the run's PATH (here a wrapper outside /usr/bin:/bin), and the
+		// detached terminal finalizer must reuse it: the killed server leaves its
+		// socket file behind, so finalizer cleanup still asks tmux about it.
+		const asyncCompleteCwd = join(tempRoot, "async-complete-cwd");
+		await mkdir(asyncCompleteCwd);
+		await writeFile(
+			join(raceBin, "pi"),
+			`#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "async-tmux-ok" }], provider: "fake", model: "fake/model", usage: { inputTokens: 1, outputTokens: 1 }, stopReason: "stop" } }) + "\\n");
+`,
+			{ mode: 0o700 },
+		);
+		const asyncCompleteRun = await runSubagent({
+			cwd: asyncCompleteCwd,
+			backend: "tmux",
+			task: "async tmux completion",
+			async: true,
+		});
+		const asyncCompleteWait = await waitForSubagent({
+			cwd: asyncCompleteCwd,
+			runId: asyncCompleteRun.runId,
+			attemptId: asyncCompleteRun.attemptId,
+			timeoutMs: 30_000,
+			pollIntervalMs: 50,
+		});
+		assert.equal(
+			asyncCompleteWait.status,
+			"completed",
+			"async tmux run must reach a terminal record after its child exits",
+		);
+		assert.equal(asyncCompleteWait.snapshot?.status, "completed");
+		const asyncCompleteEvents = await readFile(
+			join(
+				asyncCompleteCwd,
+				".pi/agent/runs",
+				asyncCompleteRun.runId,
+				"events.jsonl",
+			),
+			"utf8",
+		);
+		assert.match(asyncCompleteEvents, /"type":"run\.completed"/u);
 		process.env.PATH = originalPath;
 	}
 
