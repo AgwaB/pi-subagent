@@ -125,6 +125,8 @@ try {
 			defaultBackend,
 			`compiled-host sync auto keeps the ${defaultBackend} preference`,
 		);
+		// Only an inline fallback is replaced; an out-of-process preference is kept.
+		const compiledAsyncBackend = defaultBackend === "inline" ? "headless" : defaultBackend;
 		for (const asyncInput of [
 			{ async: true },
 			{ onComplete: "notify" },
@@ -132,14 +134,14 @@ try {
 		]) {
 			assert.equal(
 				resolveBackend({ task: "inspect", ...asyncInput }).backend,
-				"headless",
-				`compiled-host async ${JSON.stringify(asyncInput)} routes to headless`,
+				compiledAsyncBackend,
+				`compiled-host async ${JSON.stringify(asyncInput)} with defaultBackend ${defaultBackend} routes to ${compiledAsyncBackend}`,
 			);
 		}
 		assert.equal(
 			resolveBackend({ async: true, tasks: [{ task: "one" }, { task: "two" }] }).backend,
-			"headless",
-			"compiled-host parallel async routes to headless",
+			compiledAsyncBackend,
+			`compiled-host parallel async with defaultBackend ${defaultBackend} routes to ${compiledAsyncBackend}`,
 		);
 		assert.equal(
 			resolveBackend({ backend: "headless", async: true, task: "inspect" }).backend,

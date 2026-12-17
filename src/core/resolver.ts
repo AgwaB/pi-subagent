@@ -79,8 +79,9 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
   // Omitted keep is best-effort retention; only an explicit session need forces a child process.
   const needsSession = (session: typeof input.session) => session?.keep === true || session?.mode === "resume" || session?.mode === "fork";
   if (needsSession(input.session) || input.tasks?.some((task) => needsSession(task.session))) return completed("headless");
-  // Async auto runs also go out of process on a compiled host; the preference
-  // fallback below must not send them back to inline.
-  if (asyncRequested && isBunCompiledHost()) return completed("headless");
-  return completed(readPreferences().defaultBackend ?? "inline");
+  const preferred = readPreferences().defaultBackend;
+  // Async auto runs also go out of process on a compiled host; an inline (or
+  // absent) preference falls back to headless, an out-of-process one is kept.
+  if (asyncRequested && isBunCompiledHost() && (preferred ?? "inline") === "inline") return completed("headless");
+  return completed(preferred ?? "inline");
 }
