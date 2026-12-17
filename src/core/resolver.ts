@@ -3,6 +3,7 @@ import type { ResolveOutput, ResolvedBackend } from "./constants.ts";
 import { validateResolveInput } from "./validation.ts";
 import { resolveWorktreeIntent } from "../workspace/intent.ts";
 import { readPreferences } from "../preferences.ts";
+import { isBunCompiledHost } from "../shell-environment.ts";
 
 function completed(backend: ResolvedBackend): ResolveOutput {
   return { backend, status: "completed" };
@@ -56,6 +57,19 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
       "inline",
     );
   }
+  // A durable async run executes in a detached worker, which is a plain script
+  // rather than the Pi host. The compiled single-file binary embeds the SDK in
+  // the host only, so inline is impossible there even though it works in-process.
+  const asyncRequested =
+    input.async === true ||
+    input.onComplete === "detach" ||
+    input.onComplete === "notify";
+  if (requested === "inline" && asyncRequested && isBunCompiledHost()) {
+    return failed(
+      "async subagents need an out-of-process backend on the single-file pi binary: the durable worker is not the Pi host, so the inline SDK is unavailable there. Use backend headless (or auto) or tmux.",
+      "inline",
+    );
+  }
   if (requested !== "auto") return completed(requested);
 
   if (input.visible) return completed("tmux");
@@ -65,5 +79,8 @@ export function resolveBackend(raw: unknown = {}): ResolveOutput {
   // Omitted keep is best-effort retention; only an explicit session need forces a child process.
   const needsSession = (session: typeof input.session) => session?.keep === true || session?.mode === "resume" || session?.mode === "fork";
   if (needsSession(input.session) || input.tasks?.some((task) => needsSession(task.session))) return completed("headless");
+  // Async auto runs also go out of process on a compiled host; the preference
+  // fallback below must not send them back to inline.
+  if (asyncRequested && isBunCompiledHost()) return completed("headless");
   return completed(readPreferences().defaultBackend ?? "inline");
 }

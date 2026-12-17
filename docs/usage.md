@@ -474,6 +474,7 @@ Backend is optional. When omitted, the engine uses auto-selection:
 | worktree isolation requested (`worktree`, `workspace: "worktree"`, `worktreePolicy: "required"`, or `workspace: "auto"` with a sandbox) | `headless` |
 | effective cwd (the `cwd` argument, or the extension context's cwd when the argument is omitted) is a directory other than the parent process cwd | `headless` |
 | resume, fork or explicit `session.keep: true` (single or any parallel task) | `headless` |
+| async (`async: true`, or `onComplete: "notify"`/`"detach"`) on the single-file (Bun-compiled) Pi binary | `headless` |
 | no rule above applies | user `defaultBackend` preference, otherwise `inline` |
 
 Rules above apply to `auto`, in table order. Supported explicit backend values are `auto`, `inline`, `headless`, and `tmux`. Most users should omit `backend`. A user-only fallback preference can be set in `~/.pi/agent/pi-subagent.json` (override its path with `PI_SUBAGENT_PREFERENCES_PATH`):
@@ -485,6 +486,8 @@ Rules above apply to `auto`, in table order. Supported explicit backend values a
 `defaultBackend` accepts `"inline"`, `"headless"` or `"tmux"`. It applies only when backend is auto and no visibility, sandbox, speed, persistence, isolation/cwd or explicit session need decides. It never overrides an explicit backend. Without the preference, normal single and parallel runs retain the engine's inline default. Use `visible: true` only when you want a tmux-backed visible worker.
 
 `inline` runs the child session inside the parent Pi process and inherits the parent's ambient extensions. An extension that re-registers a built-in tool (for example a `bash` wrapper) binds that tool to the parent's process cwd, so inline cannot guarantee that tools operate inside a managed worktree or in another `cwd`. Auto-selection therefore uses `headless` for those requests, and an explicit `backend: "inline"` combined with a worktree request is rejected as a validation error instead of silently running against the shared checkout.
+
+The single-file (Bun-compiled) `pi` binary embeds Pi's SDK in its own module graph. The engine imports it in-process (so inline runs still work), but a detached async worker is a plain script and cannot see that embedded SDK. On that binary, async runs therefore resolve to `headless`, and an explicit `backend: "inline"` with `async: true`, `onComplete: "notify"`, or `onComplete: "detach"` is rejected as a validation error. Helper scripts are launched with `BUN_BE_BUN=1` so the binary runs them as Bun, and the marker is stripped again before every child Pi starts. None of this changes behaviour on a Node install.
 
 Child sessions load Pi's normal ambient extensions and skills by default, so package tools such as web access are available when enabled in Pi settings. Pass `noExtensions: true` with a non-empty `extensions` list for explicit-only extension loading, or pass `extensions: []` to disable all child extensions. Pass `skills: []` to disable child skills. Recursive subagent spawning is blocked by excluding the `subagent` tool in ordinary children; forks keep the declaration for cache compatibility but block calls through the fork-child extension.
 
