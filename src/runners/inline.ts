@@ -22,6 +22,7 @@ import {
 	sumUsageValues,
 } from "./headless-model.ts";
 import { AttemptActivityRecorder } from "./activity.ts";
+import { isBunCompiledHost } from "../shell-environment.ts";
 import {
 	flushToolCallTelemetry,
 	ToolCallTelemetryCollector,
@@ -248,6 +249,15 @@ export function setInlineSdkImporterForTests(
 	sdkImporterForTests = importer;
 }
 
+let sdkModuleImporterForTests: (() => Promise<unknown>) | undefined;
+
+/** Test seam: make the bare SDK module import itself fail. */
+export function setInlineSdkModuleImporterForTests(
+	importer: (() => Promise<unknown>) | undefined,
+): void {
+	sdkModuleImporterForTests = importer;
+}
+
 /**
  * Pi package root of the running host. A detached worker is not the host, so
  * it uses the root its parent host passed through PI_PACKAGE_ROOT_ENV. Both
@@ -283,23 +293,54 @@ async function importFromPackageRoot(
 	};
 }
 
-async function importPiSdk(): Promise<SdkImportResult> {
-	if (sdkImporterForTests !== undefined) return await sdkImporterForTests();
-	// Fail closed in the offline static harness, including detached workers.
-	if (process.env.PI_SUBAGENT_OFFLINE_CHECK === "1")
-		throw new Error("offline check refuses the real inline Pi SDK; inject a fake SDK");
+/**
+ * Best-effort package root for the SDK import, recorded in result metadata.
+ * A compiled single-file binary exposes no package.json, so the caller falls
+ * back to "embedded" when only this lookup fails.
+ */
+function piPackageSource(): string {
+	const require = createRequire(import.meta.url);
+	return dirname(require.resolve("@earendil-works/pi-coding-agent/package.json"));
+}
+
+/**
+ * Import the SDK first and resolve the package location only as metadata, so
+ * an embedded (compiled) module graph works even when no package.json exists.
+ */
+export async function importPiSdkFrom(
+	importModule: () => Promise<unknown>,
+	resolveSource: () => string,
+): Promise<SdkImportResult> {
+	const module = assertPiSdkModule(await importModule());
+	let source: string;
 	try {
-		const require = createRequire(import.meta.url);
-		const packageJson = require.resolve(
-			"@earendil-works/pi-coding-agent/package.json",
-		);
-		return {
-			module: assertPiSdkModule(await import("@earendil-works/pi-coding-agent")),
-			source: dirname(packageJson),
-		};
+		source = resolveSource();
+	} catch {
+		source = "embedded";
+	}
+	return { module, source };
+}
+
+export async function importPiSdk(): Promise<SdkImportResult> {
+	if (sdkImporterForTests !== undefined) return await sdkImporterForTests();
+	let moduleImporter: () => Promise<unknown>;
+	if (sdkModuleImporterForTests !== undefined) {
+		moduleImporter = sdkModuleImporterForTests;
+	} else {
+		// Fail closed in the offline static harness, including detached workers.
+		if (process.env.PI_SUBAGENT_OFFLINE_CHECK === "1")
+			throw new Error("offline check refuses the real inline Pi SDK; inject a fake SDK");
+		moduleImporter = () => import("@earendil-works/pi-coding-agent");
+	}
+	try {
+		return await importPiSdkFrom(moduleImporter, piPackageSource);
 	} catch (projectError) {
 		const hostRoot = hostPiPackageRoot();
 		if (hostRoot !== undefined) return await importFromPackageRoot(hostRoot);
+		if (isBunCompiledHost())
+			throw new Error(
+				"single-file pi binary: the inline Pi SDK is unavailable in this process; use backend headless (or auto) so the child runs out of process.",
+			);
 		let piBin: string;
 		try {
 			piBin = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();

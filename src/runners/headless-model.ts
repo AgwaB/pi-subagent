@@ -23,7 +23,7 @@ import {
 	inspectProcessGroup,
 	ProcessOwnershipError,
 } from "../process-identity.ts";
-import { processGateEnvironment } from "../shell-environment.ts";
+import { piChildEnv, processGateEnvironment } from "../shell-environment.ts";
 import type {
 	AgentScope,
 	FailureKind,
@@ -1162,7 +1162,12 @@ export async function runHeadlessModel(
 	): Promise<ProcessResult> {
 		const inheritedEnv = { ...process.env };
 		delete inheritedEnv.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON;
-		const explicitEnv = { ...inheritedEnv, ...(options.childEnv ?? {}) };
+		// The child must be Pi again, even when this process is the compiled
+		// single-file binary and inherited the BUN_BE_BUN script-runtime marker.
+		const explicitEnv = piChildEnv({
+			...inheritedEnv,
+			...(options.childEnv ?? {}),
+		});
 		const explicitBinding =
 			options.childEnv?.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON;
 		const attemptEnv =
@@ -1196,11 +1201,11 @@ export async function runHeadlessModel(
 								options.captureToolCalls,
 								options.signal,
 								(() => {
-									const env: NodeJS.ProcessEnv = {
+									const env: NodeJS.ProcessEnv = piChildEnv({
 										...explicitEnv,
 										...(launch.env ?? {}),
 										...(attemptEnv ?? {}),
-									};
+									});
 									delete env.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON;
 									if (explicitBinding !== undefined)
 										env.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON = explicitBinding;
@@ -1217,7 +1222,7 @@ export async function runHeadlessModel(
 						store,
 						options.captureToolCalls,
 						options.signal,
-						{ ...explicitEnv, ...(attemptEnv ?? {}) },
+						piChildEnv({ ...explicitEnv, ...(attemptEnv ?? {}) }),
 						options.onProcessStart,
 						activity,
 					);

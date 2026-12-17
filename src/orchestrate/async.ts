@@ -34,6 +34,7 @@ import { readRunResult, waitForRun } from "./status.ts";
 import { captureProcessIdentity } from "../process-identity.ts";
 import { writeDurableWorkerPayload } from "../durable-worker-payload.ts";
 import { hostPiPackageRoot, PI_PACKAGE_ROOT_ENV } from "../runners/inline.ts";
+import { scriptRuntimeEnv } from "../shell-environment.ts";
 import { handoffSessionLease } from "../sessions/lease.ts";
 import { commitSessionReference } from "../sessions/continuity.ts";
 import type { SessionLaunch } from "../sessions/types.ts";
@@ -310,7 +311,9 @@ export async function startAsyncSubagentRun(
 	);
 
 	const workerLogFd = openSync(join(store.attemptDir, "worker.log"), "a");
-	const workerEnv = { ...process.env };
+	// The worker is a plain script launched with process.execPath, so a
+	// compiled host needs BUN_BE_BUN; the worker strips it before launching Pi.
+	const workerEnv = scriptRuntimeEnv({ ...process.env });
 	delete workerEnv.PI_SUBAGENT_DURABLE_WORKER_BINDING_JSON;
 	const piPackageRoot = hostPiPackageRoot();
 	if (piPackageRoot !== undefined) workerEnv[PI_PACKAGE_ROOT_ENV] = piPackageRoot;

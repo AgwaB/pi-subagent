@@ -111,6 +111,11 @@ function spawnTerminalFinalizer({ ref, attemptId, status, worker, cwd }) {
 		detached: true,
 		stdio: "ignore",
 		env: {
+			// A compiled host launched this worker with BUN_BE_BUN=1; the
+			// finalizer is another plain script and needs the same marker.
+			...(process.env.BUN_BE_BUN === undefined
+				? {}
+				: { BUN_BE_BUN: process.env.BUN_BE_BUN }),
 			PATH: "/usr/bin:/bin",
 			LC_ALL: "C",
 			LANG: "C",
