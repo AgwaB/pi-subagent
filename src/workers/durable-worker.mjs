@@ -116,7 +116,10 @@ function spawnTerminalFinalizer({ ref, attemptId, status, worker, cwd }) {
 			...(process.env.BUN_BE_BUN === undefined
 				? {}
 				: { BUN_BE_BUN: process.env.BUN_BE_BUN }),
-			PATH: "/usr/bin:/bin",
+			// Finalizer cleanup re-checks a tmux run's private socket with the
+			// same tmux the runner resolved from this PATH; a fixed system PATH
+			// misses user installs (e.g. Homebrew) and blocks the commit forever.
+			PATH: process.env.PATH || "/usr/bin:/bin",
 			LC_ALL: "C",
 			LANG: "C",
 		},
