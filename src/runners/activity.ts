@@ -3,14 +3,16 @@ import { rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 /**
- * What a running attempt is doing now, for `/subagent panel`: the number of
- * tool calls so far and the latest tool. Display only and best effort; a
- * failed write never affects the run.
+ * What a running attempt is doing now, for `/subagent panel` and health
+ * monitors: tool call counts, in-flight count, latest tool, and latest
+ * completion outcome. Display/monitoring only and best effort; a failed write
+ * never affects the run.
  */
 export const ATTEMPT_ACTIVITY_FILE = "activity.json";
 const ACTIVITY_SCHEMA_VERSION = 1 as const;
 const WRITE_INTERVAL_MS = 1_000;
 const MAX_TARGET_CHARS = 160;
+const MAX_IN_FLIGHT_TRACKED = 64;
 /**
  * Tools whose `path` argument names the file or folder they work on. Other
  * arguments (shell commands, search patterns, file content, queries) may hold
@@ -22,6 +24,8 @@ export interface AttemptActivity {
 	schemaVersion: typeof ACTIVITY_SCHEMA_VERSION;
 	updatedAt: string;
 	toolCalls: number;
+	completedToolCalls?: number;
+	inFlightTools?: number;
 	lastTool?: { name: string; target?: string; startedAt: string };
 	lastOutcome?: "ok" | "error";
 	consecutiveErrors?: number;
@@ -57,17 +61,31 @@ function toolTarget(
 	return cleanText(shown, MAX_TARGET_CHARS);
 }
 
+function extractRawErrorText(record: Record<string, unknown>): string {
+	const result = record.result as { content?: Array<{ text?: unknown }> } | undefined;
+	if (Array.isArray(result?.content)) {
+		const texts = result.content
+			.map((block) => (typeof block?.text === "string" ? block.text : ""))
+			.filter((t) => t.length > 0);
+		if (texts.length > 0) return texts.join(" ");
+	}
+	if (typeof record.error === "string") return record.error;
+	if (
+		typeof record.error === "object" &&
+		record.error !== null &&
+		typeof (record.error as { message?: unknown }).message === "string"
+	) {
+		return (record.error as { message: string }).message;
+	}
+	return "";
+}
+
 function errorFingerprint(toolName: string, record: Record<string, unknown>): string {
 	// Secret-safe normalized hash: hashes only tool name + coarse error shape, never persists raw output.
-	const result = record.result as { content?: Array<{ text?: unknown }> } | undefined;
-	const raw =
-		typeof result?.content?.[0]?.text === "string"
-			? result.content[0].text
-			: typeof record.error === "string"
-				? record.error
-				: "";
+	const raw = extractRawErrorText(record);
 	const normalized = raw
 		.slice(0, 240)
+		.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
 		.replace(/\b\d+\b/g, "#")
 		.replace(/\s+/g, " ")
 		.trim()
@@ -83,6 +101,8 @@ export class AttemptActivityRecorder {
 	private readonly path: string;
 	private readonly cwd: string;
 	private toolCalls = 0;
+	private completedToolCalls = 0;
+	private readonly inFlight = new Map<string, string>();
 	private lastTool: AttemptActivity["lastTool"];
 	private lastOutcome: AttemptActivity["lastOutcome"];
 	private consecutiveErrors = 0;
@@ -107,6 +127,13 @@ export class AttemptActivityRecorder {
 			const name = cleanText(record.toolName, 64);
 			const target = toolTarget(record.toolName, record.args, this.cwd);
 			this.toolCalls += 1;
+			if (typeof record.toolCallId === "string" && record.toolCallId.length > 0) {
+				if (this.inFlight.size >= MAX_IN_FLIGHT_TRACKED) {
+					const oldest = this.inFlight.keys().next().value;
+					if (oldest !== undefined) this.inFlight.delete(oldest);
+				}
+				this.inFlight.set(record.toolCallId, name);
+			}
 			this.lastTool = {
 				name,
 				...(target === undefined ? {} : { target }),
@@ -115,11 +142,31 @@ export class AttemptActivityRecorder {
 			this.schedule();
 			return;
 		}
+		if (
+			record.type === "turn_end" ||
+			record.type === "agent_end" ||
+			(record.type === "message_end" &&
+				typeof record.message === "object" &&
+				record.message !== null &&
+				(record.message as { role?: unknown }).role === "assistant")
+		) {
+			if (this.inFlight.size > 0) {
+				this.inFlight.clear();
+				this.schedule();
+			}
+			return;
+		}
 		if (record.type === "tool_execution_end") {
+			let trackedName: string | undefined;
+			if (typeof record.toolCallId === "string" && record.toolCallId.length > 0) {
+				trackedName = this.inFlight.get(record.toolCallId);
+				this.inFlight.delete(record.toolCallId);
+			}
 			const toolName =
 				typeof record.toolName === "string" && record.toolName.length > 0
 					? cleanText(record.toolName, 64)
-					: (this.lastTool?.name ?? "unknown");
+					: (trackedName ?? this.lastTool?.name ?? "unknown");
+			this.completedToolCalls += 1;
 			if (record.isError === true) {
 				this.consecutiveErrors += 1;
 				this.lastOutcome = "error";
@@ -148,6 +195,8 @@ export class AttemptActivityRecorder {
 			schemaVersion: ACTIVITY_SCHEMA_VERSION,
 			updatedAt: new Date().toISOString(),
 			toolCalls: this.toolCalls,
+			completedToolCalls: this.completedToolCalls,
+			inFlightTools: this.inFlight.size,
 			...(this.lastTool === undefined ? {} : { lastTool: this.lastTool }),
 			...(this.lastOutcome === undefined ? {} : { lastOutcome: this.lastOutcome }),
 			...(this.consecutiveErrors > 0
